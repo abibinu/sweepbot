@@ -119,14 +119,13 @@ def compute_levels(
     df_ist.index = df_ist.index.tz_convert(TZ_IST)
 
     # ── Previous trading day: D-1 02:30 IST to D 02:29 IST ─────────────────
+    # If Monday (weekday 0), previous trading session is Friday (3 days back)
+    days_back = 3 if trade_date.weekday() == 0 else 1
     prev_day_start = pd.Timestamp(
         dt.datetime(trade_date.year, trade_date.month, trade_date.day,
                     CFG.day_roll_h, CFG.day_roll_m, tzinfo=TZ_IST)
-    ) - pd.Timedelta(days=1)
-    prev_day_end = pd.Timestamp(
-        dt.datetime(trade_date.year, trade_date.month, trade_date.day,
-                    CFG.day_roll_h, CFG.day_roll_m, tzinfo=TZ_IST)
-    ) - pd.Timedelta(minutes=1)
+    ) - pd.Timedelta(days=days_back)
+    prev_day_end = prev_day_start + pd.Timedelta(hours=23, minutes=59)
 
     prev_bars = df_ist[(df_ist.index >= prev_day_start) & (df_ist.index <= prev_day_end)]
     if prev_bars.empty:

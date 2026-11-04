@@ -139,7 +139,7 @@ class Config:
 
     # ── Dynamic Breakeven ────────────────────────────────────────────────────
     enable_breakeven: bool = True
-    breakeven_trigger_r: float = 1.3
+    breakeven_trigger_r: float = 1.2
     breakeven_buffer_pips: float = 0.2
 
     # ── Opening Bar (Bar 0) Seeding ──────────────────────────────────────────
