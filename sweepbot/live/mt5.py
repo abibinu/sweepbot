@@ -138,6 +138,34 @@ class MT5Broker(BrokerBase):
 
     # ── BrokerBase implementation ─────────────────────────────────────────────
 
+    def resolve_symbol(self, symbol: str) -> str:
+        """Resolve base symbol (e.g. 'EURUSD') to broker tradable symbol (e.g. 'EURUSD+')."""
+        if not self._connected or self._mt5 is None:
+            return symbol
+        try:
+            info = self._mt5.symbol_info(symbol)
+            full_mode = getattr(self._mt5, 'SYMBOL_TRADE_MODE_FULL', 4)
+            if info and getattr(info, 'trade_mode', None) == full_mode:
+                if not getattr(info, 'visible', True):
+                    self._mt5.symbol_select(symbol, True)
+                return symbol
+
+            all_syms = self._mt5.symbols_get()
+            if all_syms:
+                base = symbol.strip().upper()
+                candidates = [
+                    s.name for s in all_syms
+                    if getattr(s, 'trade_mode', None) == full_mode
+                    and (s.name == base or s.name.startswith(base) or base in s.name)
+                ]
+                if candidates:
+                    best = min(candidates, key=lambda name: len(name))
+                    self._mt5.symbol_select(best, True)
+                    return best
+        except Exception:
+            pass
+        return symbol
+
     def get_account_balance(self) -> float:
         self._require_connection()
         info = self._mt5.account_info()
@@ -147,21 +175,24 @@ class MT5Broker(BrokerBase):
 
     def get_current_bid(self, symbol: str) -> float:
         self._require_connection()
-        tick = self._mt5.symbol_info_tick(symbol)
+        actual_sym = self.resolve_symbol(symbol)
+        tick = self._mt5.symbol_info_tick(actual_sym)
         if tick is None:
             raise RuntimeError(f"No tick data for {symbol}: {self._mt5.last_error()}")
         return float(tick.bid)
 
     def get_ask(self, symbol: str) -> float:
         self._require_connection()
-        tick = self._mt5.symbol_info_tick(symbol)
+        actual_sym = self.resolve_symbol(symbol)
+        tick = self._mt5.symbol_info_tick(actual_sym)
         if tick is None:
             raise RuntimeError(f"No tick data for {symbol}: {self._mt5.last_error()}")
         return float(tick.ask)
 
     def place_order(self, order: OrderSpec) -> Optional[str]:
         self._require_connection()
-        symbol = getattr(order, "symbol", self.cfg.symbol)
+        raw_symbol = getattr(order, "symbol", self.cfg.symbol)
+        symbol = self.resolve_symbol(raw_symbol)
 
         # Block if state recovery has unresolved positions for this symbol
         if self.has_recovered_positions_for(symbol):
@@ -287,6 +318,7 @@ class MT5Broker(BrokerBase):
 
     def get_m1_bars(self, symbol: str, count: int) -> pd.DataFrame:
         self._require_connection()
+        symbol = self.resolve_symbol(symbol)
         mt5 = self._mt5
         mt5.symbol_select(symbol, True)
 
