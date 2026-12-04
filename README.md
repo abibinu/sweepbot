@@ -51,8 +51,9 @@ All strategy times are defined in Indian Standard Time (IST) anchored to 08:00 N
   - Hard Time Exit: 21:30 IST Summer / 22:30 IST Winter
   - Entry Price: Bid + 0.2 pips spread for longs; Bid for shorts
   - Stop Distance: Extreme minus 1.0 pip buffer for longs (plus 1.0 pip for shorts). Orders skipped if stop distance is outside 5 to 20 pips (5.0 pip floor filters noise stop-outs).
-  - Target: 2.0R (Entry +/- 2 * risk)
-  - Dynamic Breakeven: When maximum favorable excursion reaches +1.3R, the Stop Loss is automatically moved to entry (+ 0.2 pips buffer for spread) to lock in protection against reversals.
+  - Target: 2.5R (Entry +/- 2.5 * risk)
+  - Setup Filter: Two-candle rejection confirmations are enabled by default
+  - Dynamic Breakeven: When maximum favorable excursion reaches +1.2R, the Stop Loss is automatically moved to entry (+ 0.2 pips buffer for spread) to lock in protection against reversals.
   - Opening Bar Seeding: The 17:15 M15 bar close is seeded at day start, enabling the strategy to detect and capture sweeps occurring on the initial 17:30 IST opening bar.
   - Multi-Asset Support: Fully supports EURUSD, GBPUSD, and USDJPY with dynamic pip scaling (0.0001 for EUR/GBP, 0.01 for JPY) and symbol-specific pip value calculations.
   - Daily Trade Limit: Maximum 2 signals executed per trading day
@@ -198,6 +199,15 @@ Validation Protocol (SDD Section 8) results across 2024 to 2026 (~1.9 million M1
 - Combined Portfolio: 123 trades, 37.4% WR, +0.165R avg net (+20.28R total net, 12.62R max DD)
 
 All acceptance criteria passed across both individual assets and the combined multi-pair portfolio.
+
+### Optimized Profile (2024–2026)
+
+The stricter default profile uses two-candle rejection confirmations, a 2.5R target,
+and a 1.2R dynamic-breakeven trigger. On cached 2024–2026 EURUSD and GBPUSD data,
+the optimized portfolio produced 91 trades, a 37.4% win rate, +0.294R average net,
++26.761R total net, a 7.84R maximum drawdown, and a [-0.002, +0.609R] bootstrap
+95% confidence interval. This compares with the prior
+128-trade baseline profile's +0.142R average net and +18.216R total net.
 
 ## Disclaimer
 

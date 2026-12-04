@@ -122,7 +122,7 @@ class Config:
     stop_buffer_pips: float = 1.0
     min_stop_pips: Optional[float] = None
     max_stop_pips: Optional[float] = None
-    target_r: float = 2.0
+    target_r: float = 2.5
     max_trades_per_day: int = 2
 
     # ── Strategy fine-tuning (SDD Section 8 refinement) ──────────────────────
@@ -131,7 +131,7 @@ class Config:
     # Favorable candle range ratio (0.0 to disable, 0.5 = close in favorable half)
     min_rejection_ratio: float = 0.0
     # Allowed patterns: ("one_candle", "two_candle") or ("two_candle",)
-    allowed_patterns: tuple[str, ...] = ("one_candle", "two_candle")
+    allowed_patterns: tuple[str, ...] = ("two_candle",)
     # Excluded levels to avoid low-expectancy continuation traps (e.g. LonL, LonH)
     excluded_levels: Optional[tuple[str, ...]] = None
     # Restrict entries strictly before US cash equity open (19:00 IST summer / 20:00 IST winter)

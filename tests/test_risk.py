@@ -5,6 +5,7 @@ Tests for position sizing, stop/target computation, and commission.
 """
 import math
 import pytest
+from dataclasses import replace
 
 from sweepbot.config import CFG, PIP
 from sweepbot.risk import (
@@ -53,7 +54,8 @@ class TestStopTarget:
         sig = _make_signal(Direction.LONG, extreme=1.0880)
         # entry at 1.0895: risk = 1.0895 - (1.0880 - 0.0001) = 0.0016 = 16 pips ✓
         entry = 1.0895
-        stop, target, risk_pips = compute_stop_target(sig, entry)
+        cfg = replace(CFG, target_r=2.0)
+        stop, target, risk_pips = compute_stop_target(sig, entry, cfg)
 
         expected_stop = 1.0880 - CFG.stop_buffer_pips * PIP
         assert stop == pytest.approx(expected_stop, abs=1e-6)

@@ -13,6 +13,7 @@ Tests cover all detection cases from SDD §2.5:
   - No sweep (prev_close below level)
 """
 import datetime as dt
+import dataclasses
 import pytest
 import pandas as pd
 from zoneinfo import ZoneInfo
@@ -61,7 +62,8 @@ class TestOneCandleLong:
     """Support sweep + one-candle rejection (bar closes above level)."""
 
     def test_basic_one_candle_long(self):
-        sm = StrategyStateMachine(cfg=CFG)
+        cfg = dataclasses.replace(CFG, allowed_patterns=("one_candle", "two_candle"))
+        sm = StrategyStateMachine(cfg=cfg)
         sm.on_day_start(TRADE_DATE, LEVELS)
 
         # Level: PDL = 1.0900
@@ -98,7 +100,8 @@ class TestOneCandleShort:
     """Resistance sweep + one-candle rejection (bar closes below level)."""
 
     def test_basic_one_candle_short(self):
-        sm = StrategyStateMachine(cfg=CFG)
+        cfg = dataclasses.replace(CFG, allowed_patterns=("one_candle", "two_candle"))
+        sm = StrategyStateMachine(cfg=cfg)
         sm.on_day_start(TRADE_DATE, LEVELS)
 
         L = LEVELS.pdh  # 1.1100
@@ -165,7 +168,8 @@ class TestLevelConsumed:
     """A level should only fire once per day."""
 
     def test_level_consumed_after_first_signal(self):
-        sm = StrategyStateMachine(cfg=CFG)
+        cfg = dataclasses.replace(CFG, allowed_patterns=("one_candle", "two_candle"))
+        sm = StrategyStateMachine(cfg=cfg)
         sm.on_day_start(TRADE_DATE, LEVELS)
 
         L = LEVELS.pdl
@@ -261,7 +265,10 @@ class TestFineTuning:
         assert len(sigs) == 0
 
         # Now test with require_rejection_color=False -> should accept
-        cfg_relaxed = Config(require_rejection_color=False)
+        cfg_relaxed = Config(
+            require_rejection_color=False,
+            allowed_patterns=("one_candle", "two_candle"),
+        )
         sm2 = StrategyStateMachine(cfg=cfg_relaxed)
         sm2.on_day_start(TRADE_DATE, LEVELS)
         sm2.on_m15_close(0, dummy)
@@ -306,7 +313,8 @@ class TestOpeningBarSeed:
 
     def test_bar_zero_can_trigger_signal_with_seed(self):
         """When seed_prev_close is provided, bar 0 (17:30 IST) can detect a sweep and signal."""
-        sm = StrategyStateMachine(cfg=CFG)
+        cfg = dataclasses.replace(CFG, allowed_patterns=("one_candle", "two_candle"))
+        sm = StrategyStateMachine(cfg=cfg)
         L = LEVELS.pdl
         # London close at 17:15 was above PDL
         sm.on_day_start(TRADE_DATE, LEVELS, seed_prev_close=L + 0.0010)
@@ -332,7 +340,11 @@ class TestEarlyEntriesFilter:
 
     def test_late_entry_rejected_when_early_only_true(self):
         from dataclasses import replace
-        cfg_early = replace(CFG, early_entries_only=True)
+        cfg_early = replace(
+            CFG,
+            early_entries_only=True,
+            allowed_patterns=("one_candle", "two_candle"),
+        )
         sm = StrategyStateMachine(cfg=cfg_early)
         sm.on_day_start(TRADE_DATE, LEVELS)
         L = LEVELS.pdl
@@ -354,7 +366,11 @@ class TestEarlyEntriesFilter:
 
     def test_late_entry_allowed_when_early_only_false(self):
         from dataclasses import replace
-        cfg_all = replace(CFG, early_entries_only=False)
+        cfg_all = replace(
+            CFG,
+            early_entries_only=False,
+            allowed_patterns=("one_candle", "two_candle"),
+        )
         sm = StrategyStateMachine(cfg=cfg_all)
         sm.on_day_start(TRADE_DATE, LEVELS)
         L = LEVELS.pdl

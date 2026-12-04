@@ -10,6 +10,7 @@ Verifies the complete backtest pipeline:
   - Metrics computation and CSV export
 """
 import datetime as dt
+import dataclasses
 import tempfile
 from pathlib import Path
 import pytest
@@ -122,10 +123,15 @@ class TestRunBacktest:
         with tempfile.TemporaryDirectory() as tmpdir:
             out_csv = Path(tmpdir) / "trades.csv"
 
+            cfg = dataclasses.replace(
+                CFG,
+                allowed_patterns=("one_candle", "two_candle"),
+                target_r=2.0,
+            )
             results, metrics = run_backtest(
                 df,
                 account_balance=10_000.0,
-                cfg=CFG,
+                cfg=cfg,
                 print_log=False,
                 save_csv=str(out_csv),
                 title="Integration Test Backtest",

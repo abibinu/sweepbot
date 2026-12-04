@@ -7,6 +7,12 @@ from sweepbot.config import Config, SYMBOL_PROFILES
 
 
 class TestConfigSymbolProfiles:
+    def test_optimized_exit_defaults(self):
+        cfg = Config()
+        assert cfg.target_r == 2.5
+        assert cfg.allowed_patterns == ("two_candle",)
+        assert cfg.breakeven_trigger_r == 1.2
+
     def test_eurusd_defaults(self):
         cfg = Config()
         assert cfg.symbol == "EURUSD"
