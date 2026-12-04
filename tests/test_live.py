@@ -76,18 +76,30 @@ class TestPaperBroker:
         assert len(broker.get_open_positions("EURUSD")) == 0
         assert len(broker._closed_trades) == 1
 
-    def test_scalping_live_execution_requires_paper_broker(self):
+    def test_scalping_live_execution_accepts_non_paper_broker(self, monkeypatch):
         from dataclasses import replace
-        from sweepbot.live.runner import run_live
+        from sweepbot.live import runner
 
-        with pytest.raises(RuntimeError, match="Live orders are disabled"):
-            run_live(
-                broker=MagicMock(),
-                symbols=["EURUSD"],
-                cfg=replace(CFG, strategy_mode="scalping"),
-                dry_run=False,
-                wait_for_arm=False,
-            )
+        called = {}
+        monkeypatch.setattr(
+            runner,
+            "_run_scalping_live",
+            lambda broker, symbols, cfg, dry_run, *args, **kwargs: called.update({
+                "symbols": symbols,
+                "dry_run": dry_run,
+                "mode": cfg.strategy_mode,
+            }),
+        )
+
+        runner.run_live(
+            broker=MagicMock(),
+            symbols=["EURUSD"],
+            cfg=replace(CFG, strategy_mode="scalping"),
+            dry_run=False,
+            wait_for_arm=False,
+        )
+
+        assert called == {"symbols": ["EURUSD"], "dry_run": False, "mode": "scalping"}
 
 
 class TestMT5StateRecovery:
@@ -518,3 +530,8 @@ class TestMT5Breakeven:
         assert req["action"] == 6
         assert req["symbol"] == "EURUSD+"
         assert req["sl"] == pytest.approx(1.09002, abs=1e-5)
+
+        positions = broker.get_open_positions("EURUSD")
+        assert len(positions) == 1
+        assert positions[0]["symbol"] == "EURUSD+"
+        mock_mt5.positions_get.assert_called_with(symbol="EURUSD+")

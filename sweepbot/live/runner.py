@@ -140,13 +140,6 @@ def run_live(
         symbol_list = [s.strip().upper() for s in symbols]
 
     if cfg.strategy_mode == "scalping":
-        if not dry_run:
-            from sweepbot.live.paper import PaperBroker
-            if not isinstance(broker, PaperBroker):
-                raise RuntimeError(
-                    "Live orders are disabled for the experimental scalping profile; "
-                    "use PaperBroker or dry-run until it passes forward validation."
-                )
         _run_scalping_live(
             broker,
             symbol_list,
@@ -503,6 +496,14 @@ def _run_scalping_live(
         cfg.scalp_max_holding_minutes,
         entry_end.strftime("%H:%M"),
     )
+    if notifier.is_enabled:
+        notifier.notify_startup(
+            date_str=str(trade_date),
+            symbols=symbols,
+            equity=start_balance,
+            kill_threshold=kill_threshold,
+            mode=f"{'DRY RUN' if dry_run else 'LIVE'} SCALPING",
+        )
     bar_count = 0
     while max_bars is None or bar_count < max_bars:
         now = _now_ist()
@@ -510,8 +511,11 @@ def _run_scalping_live(
             log.info("Scalping session exit reached; closing positions.")
             _close_scalp_positions(broker, session_tickets)
             break
-        if broker.get_account_balance() <= kill_threshold:
+        cur_balance = broker.get_account_balance()
+        if cur_balance <= kill_threshold:
             log.error("Scalping daily loss kill switch triggered.")
+            if notifier.is_enabled:
+                notifier.notify_kill_switch(cur_balance, kill_threshold)
             _close_scalp_positions(broker, session_tickets)
             break
 
@@ -590,7 +594,7 @@ def _run_scalping_live(
             if signal is None or signal.entry_bar_time.tz_convert("UTC") != closed_before:
                 continue
             if dry_run:
-                log.info("[DRY RUN] M1 scalp signal on %s: %s", sym, signal)
+                log.info("[DRY RUN] M%d scalp signal on %s: %s", cfg_s.scalp_tf_minutes, sym, signal)
                 continue
 
             try:

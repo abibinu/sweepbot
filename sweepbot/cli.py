@@ -254,11 +254,6 @@ def verify_tz(ctx, csv_path):
 @click.pass_context
 def live(ctx, mode, strategy, dry_run, symbol, early_only, risk_pct, max_positions, skip_wait, tg_token, tg_chat_id, login, password, server):
     """Run the live / paper trading session."""
-    if strategy == "scalping" and mode == "live" and not dry_run:
-        raise click.ClickException(
-            "Live execution is disabled for the experimental scalping profile. "
-            "Use --mode paper or --dry-run until it passes out-of-sample and forward validation."
-        )
     import dataclasses
     from sweepbot.config import CFG
 

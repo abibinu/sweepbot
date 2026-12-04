@@ -225,9 +225,9 @@ class MT5Broker(BrokerBase):
             "symbol": symbol,
             "volume": order.lot_size,
             "type": order_type,
-            "price": price,
-            "sl": order.stop_price,
-            "tp": order.target_price,
+            "price": self._round_price(symbol, price),
+            "sl": self._round_price(symbol, order.stop_price),
+            "tp": self._round_price(symbol, order.target_price),
             "deviation": 20,           # max slippage in points
             "magic": 20261026,         # magic number for this bot
             "comment": f"sweepbot {order.signal.level_name}",
@@ -299,11 +299,23 @@ class MT5Broker(BrokerBase):
         self._recovered_tickets.discard(ticket)
         return True
 
+    def _round_price(self, symbol: str, price: float) -> float:
+        """Round price/SL/TP to the broker symbol's configured decimal digits."""
+        digits = 3 if "JPY" in symbol.upper() else 5
+        try:
+            info = self._mt5.symbol_info(symbol)
+            if info is not None and isinstance(getattr(info, "digits", None), int):
+                digits = info.digits
+        except Exception:
+            pass
+        return round(float(price), digits)
+
     def get_open_positions(self, symbol: Optional[str] = None) -> list[dict]:
         self._require_connection()
         mt5 = self._mt5
         if symbol is not None:
-            positions = mt5.positions_get(symbol=symbol)
+            actual_sym = self.resolve_symbol(symbol)
+            positions = mt5.positions_get(symbol=actual_sym)
         else:
             positions = mt5.positions_get()
         if positions is None:
@@ -437,7 +449,7 @@ class MT5Broker(BrokerBase):
                         "action": mt5.TRADE_ACTION_SLTP,
                         "position": int(ticket),
                         "symbol": actual_sym,
-                        "sl": new_sl,
+                        "sl": self._round_price(actual_sym, new_sl),
                         "tp": pos["tp"],
                     }
                     result = mt5.order_send(request)

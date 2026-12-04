@@ -134,7 +134,7 @@ detecting two-candle rolling 3-hour (`36` M5 bars) liquidity sweeps >= `1.5` pip
   - `USDJPY`: `434` trades, `35.7%` WR, `+25.31R`
 - **All 5 Pairs (`EURUSD, GBPUSD, USDJPY, AUDUSD, USDCAD`)**: `865` trades, `37.8%` WR, `+0.104R` avg net (`+89.68R` total net, `20.90R` max DD).
 
-Real scalping orders remain guarded behind paper/dry-run mode until you complete live-tick forward validation in paper mode (`--mode paper --strategy scalping`) with your target broker's live spreads and execution latency.
+Live/Demo MT5 execution (`--mode live --strategy scalping`) is enabled; forward-test on a demo account first to confirm live spread and execution quality with your broker.
 
 Run a multi-pair portfolio backtest across EURUSD and GBPUSD:
 ```bash
@@ -174,12 +174,12 @@ Run in paper trading mode (tracks positions virtually using live prices):
 sweepbot live --mode paper --symbol EURUSD
 ```
 
-Run the M5 scalper in paper mode (recommended before any live use):
+Run the M5 scalper in live/demo or paper mode:
 ```bash
-sweepbot live --mode paper --strategy scalping --symbol EURUSD,GBPUSD,USDJPY
+sweepbot live --mode live --strategy scalping --symbol EURUSD,GBPUSD,USDJPY
 ```
 
-This is an M5 intraday scalping strategy (evaluating completed M5 bars from live MT5 M1 streams), not true tick-level high-frequency trading. Validate it in paper mode with the target broker's live spreads and slippage before unlocking real orders.
+This is an M5 intraday scalping strategy (evaluating completed M5 bars from live MT5 M1 streams), not true tick-level high-frequency trading. Forward-test on your demo account to monitor live spreads and slippage before deploying real funds.
 
 Run in live mode with order execution:
 ```bash

@@ -30,16 +30,39 @@ class TestCli:
         assert "live" in result.output
         assert "verify-tz" in result.output
 
-    def test_scalping_live_orders_are_blocked_until_validated(self):
+    def test_scalping_live_orders_allowed(self, monkeypatch):
+        captured = {}
+
+        class DummyBroker:
+            def __init__(self, cfg):
+                captured["cfg"] = cfg
+            def connect(self):
+                return True
+            def disconnect(self):
+                pass
+
+        monkeypatch.setattr("sweepbot.live.mt5.MT5Broker", DummyBroker)
+        monkeypatch.setattr(
+            "sweepbot.live.runner.run_live",
+            lambda broker, symbols, cfg, dry_run, wait_for_arm: captured.update({
+                "symbols": symbols,
+                "dry_run": dry_run,
+                "strategy_mode": cfg.strategy_mode,
+            }),
+        )
+
         result = CliRunner().invoke(main, [
             "live",
             "--strategy", "scalping",
             "--mode", "live",
-            "--symbol", "EURUSD",
+            "--symbol", "EURUSD,GBPUSD,USDJPY",
+            "--skip-wait",
         ])
 
-        assert result.exit_code != 0
-        assert "Live execution is disabled" in result.output
+        assert result.exit_code == 0
+        assert captured["strategy_mode"] == "scalping"
+        assert captured["dry_run"] is False
+        assert captured["symbols"] == ["EURUSD", "GBPUSD", "USDJPY"]
 
     def test_backtest_with_csv(self):
         # Generate synthetic day data and save as CSV
