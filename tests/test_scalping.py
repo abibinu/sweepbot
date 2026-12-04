@@ -118,3 +118,25 @@ class TestM5ScalpSignals:
         assert trades[0].gross_r == pytest.approx(cfg.scalp_target_r)
         assert trades[0].net_r < trades[0].gross_r
         assert metrics.trade_count == 1
+
+    def test_portfolio_daily_cap_and_defaults(self):
+        from types import SimpleNamespace
+        from sweepbot.engine.scalping import apply_portfolio_daily_cap
+
+        cfg = Config(strategy_mode="scalping")
+        assert cfg.risk_per_trade_pct == 1.0
+        assert cfg.scalp_max_trades_per_day == 2
+        assert cfg.scalp_max_portfolio_trades_per_day == 2
+
+        day1 = pd.Timestamp("2025-06-10 13:00:00", tz=TZ_IST)
+        day2 = pd.Timestamp("2025-06-11 13:00:00", tz=TZ_IST)
+        mock_trades = [
+            SimpleNamespace(entry_time=day1 + pd.Timedelta(minutes=10 * i)) for i in range(4)
+        ] + [
+            SimpleNamespace(entry_time=day2 + pd.Timedelta(minutes=10 * i)) for i in range(3)
+        ]
+
+        capped = apply_portfolio_daily_cap(mock_trades, max_trades_per_day=2)
+        assert len(capped) == 4
+        assert [t.entry_time.date() for t in capped].count(day1.date()) == 2
+        assert [t.entry_time.date() for t in capped].count(day2.date()) == 2

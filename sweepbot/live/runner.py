@@ -474,6 +474,7 @@ def _run_scalping_live(
             scalp_target_r=cfg.scalp_target_r,
             scalp_max_holding_minutes=cfg.scalp_max_holding_minutes,
             scalp_max_trades_per_day=cfg.scalp_max_trades_per_day,
+            scalp_max_portfolio_trades_per_day=cfg.scalp_max_portfolio_trades_per_day,
             scalp_session_start_h=cfg.scalp_session_start_h,
             scalp_session_start_m=cfg.scalp_session_start_m,
             scalp_end_at_ny_open=cfg.scalp_end_at_ny_open,
@@ -557,6 +558,8 @@ def _run_scalping_live(
 
         for sym in symbols:
             cfg_s = cfg_map[sym]
+            if sum(trades_today.values()) >= cfg.scalp_max_portfolio_trades_per_day:
+                break
             if trades_today[sym] >= cfg_s.scalp_max_trades_per_day:
                 continue
             if len(broker.get_open_positions()) >= cfg.max_open_positions:

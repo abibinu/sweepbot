@@ -136,7 +136,8 @@ class Config:
     scalp_max_stop_pips: float = 20.0
     scalp_target_r: float = 2.5
     scalp_max_holding_minutes: int = 180
-    scalp_max_trades_per_day: int = 5
+    scalp_max_trades_per_day: int = 2
+    scalp_max_portfolio_trades_per_day: int = 2
     scalp_session_start_h: int = 12
     scalp_session_start_m: int = 30
     scalp_end_at_ny_open: bool = True
@@ -190,8 +191,7 @@ class Config:
         return cls(**profile)
 
     # ── Risk ─────────────────────────────────────────────────────────────────
-    # Use 0.25% until strategy is validated, then promote to 0.5%
-    risk_per_trade_pct: float = 0.25
+    risk_per_trade_pct: float = 1.0
 
     # ── Cost model ───────────────────────────────────────────────────────────
     spread_pips: float = 0.2          # Half-spread applied to entry/exit

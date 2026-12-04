@@ -100,10 +100,10 @@ class TestStopTarget:
 
 class TestLotSize:
     def test_lot_sizing_basic(self):
-        """0.25% of 10000 = $25 risk. At 10 pip stop: $10/pip/lot → 0.25 lots."""
+        """1.0% of 10000 = $100 risk. At 10 pip stop: $10/pip/lot → 1.00 lots."""
         lots = compute_lot_size(account_balance=10_000.0, risk_pips=10.0)
-        # 25 / (10 * 10) = 0.25 → rounds to 0.25
-        assert lots == pytest.approx(0.25, abs=0.01)
+        # 100 / (10 * 10) = 1.00 → rounds to 1.00
+        assert lots == pytest.approx(1.00, abs=0.01)
 
     def test_min_lot_floor(self):
         """Very small account should still get min_lot."""

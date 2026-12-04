@@ -73,7 +73,6 @@ def backtest(ctx, start, end, csv_path, balance, no_log, out_csv, risk_pct, symb
         sym = symbols[0]
         overrides = {"early_entries_only": early_only, "strategy_mode": strategy}
         if strategy == "scalping":
-            overrides["risk_per_trade_pct"] = 0.5
             overrides["enable_breakeven"] = False
         if risk_pct is not None:
             overrides["risk_per_trade_pct"] = risk_pct
@@ -117,7 +116,6 @@ def backtest(ctx, start, end, csv_path, balance, no_log, out_csv, risk_pct, symb
         for sym in symbols:
             overrides = {"early_entries_only": early_only, "strategy_mode": strategy}
             if strategy == "scalping":
-                overrides["risk_per_trade_pct"] = 0.5
                 overrides["enable_breakeven"] = False
             if risk_pct is not None:
                 overrides["risk_per_trade_pct"] = risk_pct
@@ -140,6 +138,15 @@ def backtest(ctx, start, end, csv_path, balance, no_log, out_csv, risk_pct, symb
             symbol_summaries[sym] = (len(trades_sym), metrics_sym.total_net_r, metrics_sym.win_rate)
 
         all_portfolio_trades.sort(key=lambda t: t.entry_time)
+        if strategy == "scalping":
+            from sweepbot.engine.scalping import apply_portfolio_daily_cap
+            all_portfolio_trades = apply_portfolio_daily_cap(
+                all_portfolio_trades, CFG.scalp_max_portfolio_trades_per_day
+            )
+            for sym in symbols:
+                sym_tr = [t for t in all_portfolio_trades if getattr(t.order, "symbol", sym) == sym]
+                sym_m = compute_metrics(sym_tr)
+                symbol_summaries[sym] = (len(sym_tr), sym_m.total_net_r, sym_m.win_rate)
         metrics = compute_metrics(all_portfolio_trades)
 
         if not no_log:
@@ -234,7 +241,7 @@ def verify_tz(ctx, csv_path):
 @click.option("--early-only/--all-window", "early_only", default=True,
               help="Restrict entries before 19:00 IST / 09:30 NY cash open")
 @click.option("--risk-pct", default=None, type=float,
-              help="Risk per trade as % equity (default: 0.25% sweep / 0.50% scalping)")
+              help="Risk per trade as % equity (default: 1.0%)")
 @click.option("--max-positions", default=None, type=int,
               help="Max concurrent open positions across portfolio (default: 3)")
 @click.option("--skip-wait", is_flag=True, default=False,
@@ -264,7 +271,6 @@ def live(ctx, mode, strategy, dry_run, symbol, early_only, risk_pct, max_positio
         "strategy_mode": strategy,
     }
     if strategy == "scalping":
-        overrides["risk_per_trade_pct"] = 0.5
         overrides["enable_breakeven"] = False
     if risk_pct is not None:
         overrides["risk_per_trade_pct"] = risk_pct

@@ -57,7 +57,7 @@ All strategy times are defined in Indian Standard Time (IST) anchored to 08:00 N
   - Opening Bar Seeding: The 17:15 M15 bar close is seeded at day start, enabling the strategy to detect and capture sweeps occurring on the initial 17:30 IST opening bar.
   - Multi-Asset Support: Fully supports EURUSD, GBPUSD, and USDJPY with dynamic pip scaling (0.0001 for EUR/GBP, 0.01 for JPY) and symbol-specific pip value calculations.
   - Daily Trade Limit: Maximum 2 signals executed per trading day
-  - Risk per Trade: 0.25% of equity (expandable to 0.5% post-validation)
+  - Risk per Trade: 1.0% of equity (with daily loss kill switch at -1.5%)
   - Commissions: 3.00 USD per standard lot round-turn, converted to R units and deducted from net PnL
 - Strategy Fine-Tuning (SDD Section 8 Refinements and Asset Calibration):
   - Rejection Confirmation: For LONG setups, the rejection candle must close bullish (`close > open`); for SHORT setups, it must close bearish (`close < open`). Eliminates opposite-color fakeouts.
@@ -120,19 +120,19 @@ sweepbot backtest --start 2025-01-01 --end 2025-12-31 --symbol GBPUSD
 
 Run the M5 London sweep-and-reject scalping profile:
 ```bash
-sweepbot backtest --start 2024-01-02 --end 2026-10-25 --symbol EURUSD,GBPUSD,USDJPY --strategy scalping --risk-pct 1.0
+sweepbot backtest --start 2024-01-02 --end 2026-10-25 --symbol EURUSD,GBPUSD,USDJPY --strategy scalping
 ```
 
 The configured scalping profile resamples M1 bars into completed M5 bars during the London session
 (`12:30 IST` up to New York open at `17:30 IST` summer / `18:30 IST` winter, with zero overlap against the NY sweep strategy),
 detecting two-candle rolling 3-hour (`36` M5 bars) liquidity sweeps >= `1.5` pips with confirming rejection candle closes,
 `7.0–20.0` pip stop bounds (plus `1.0` pip buffer), a `2.5R` target, a `180`-minute maximum holding time,
-and up to `5` trades per symbol/day. In the cached `2024-01-02 -> 2026-10-25` test at `1.0%` risk per trade:
-- **3-Pair London Core (`EURUSD, GBPUSD, USDJPY`)**: `1,013` trades, `36.8%` WR, `+0.096R` avg net (`+97.647R` total net, `27.32R` max DD, 95% CI `[+0.004, +0.189]`).
-  - `EURUSD`: `166` trades, `38.0%` WR, `+19.81R`
-  - `GBPUSD`: `342` trades, `37.4%` WR, `+45.69R`
-  - `USDJPY`: `505` trades, `36.0%` WR, `+32.15R`
-- **All 5 Pairs (`EURUSD, GBPUSD, USDJPY, AUDUSD, USDCAD`)**: `1,193` trades, `36.9%` WR, `+0.069R` avg net (`+82.215R` total net, `29.67R` max DD).
+`1.0%` risk per trade, and up to `2` trades per day (`2` per symbol / `2` across the portfolio). In the cached `2024-01-02 -> 2026-10-25` test:
+- **3-Pair London Core (`EURUSD, GBPUSD, USDJPY`)**: `804` trades, `37.6%` WR, `+0.120R` avg net (`+96.780R` total net, `25.89R` max DD, 95% CI `[+0.015, +0.229]`).
+  - `EURUSD`: `116` trades, `39.7%` WR, `+20.45R`
+  - `GBPUSD`: `254` trades, `39.8%` WR, `+51.03R`
+  - `USDJPY`: `434` trades, `35.7%` WR, `+25.31R`
+- **All 5 Pairs (`EURUSD, GBPUSD, USDJPY, AUDUSD, USDCAD`)**: `865` trades, `37.8%` WR, `+0.104R` avg net (`+89.68R` total net, `20.90R` max DD).
 
 Real scalping orders remain guarded behind paper/dry-run mode until you complete live-tick forward validation in paper mode (`--mode paper --strategy scalping`) with your target broker's live spreads and execution latency.
 

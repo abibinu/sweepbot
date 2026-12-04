@@ -78,3 +78,21 @@ def run_scalping_backtest(
         save_trade_csv(results, save_csv)
     log.info("Scalping backtest complete: %d trades", len(results))
     return results, metrics
+
+
+def apply_portfolio_daily_cap(
+    results: list[TradeResult],
+    max_trades_per_day: int,
+) -> list[TradeResult]:
+    """Keep at most *max_trades_per_day* trades per trading day across a portfolio."""
+    if max_trades_per_day <= 0:
+        return []
+    ordered = sorted(results, key=lambda trade: trade.entry_time)
+    kept: list[TradeResult] = []
+    counts: dict[dt.date, int] = {}
+    for trade in ordered:
+        trade_date = trading_day_label(trade.entry_time.tz_convert(TZ_IST))
+        if counts.get(trade_date, 0) < max_trades_per_day:
+            kept.append(trade)
+            counts[trade_date] = counts.get(trade_date, 0) + 1
+    return kept
