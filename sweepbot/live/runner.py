@@ -55,6 +55,11 @@ def _next_m15_close(now: pd.Timestamp, cfg=CFG) -> pd.Timestamp:
     return next_close
 
 
+def _next_m1_close(now: pd.Timestamp) -> pd.Timestamp:
+    """Return the next minute boundary plus a one-second bar-finalization buffer."""
+    return now.floor("min") + pd.Timedelta(minutes=1, seconds=1)
+
+
 def print_portfolio_dashboard(
     levels_map: dict[str, DayLevels],
     cfg_map: dict[str, Config],
@@ -133,6 +138,26 @@ def run_live(
         symbol_list = [s.strip().upper() for s in symbols.split(",") if s.strip()]
     else:
         symbol_list = [s.strip().upper() for s in symbols]
+
+    if cfg.strategy_mode == "scalping":
+        if not dry_run:
+            from sweepbot.live.paper import PaperBroker
+            if not isinstance(broker, PaperBroker):
+                raise RuntimeError(
+                    "Live orders are disabled for the experimental scalping profile; "
+                    "use PaperBroker or dry-run until it passes forward validation."
+                )
+        _run_scalping_live(
+            broker,
+            symbol_list,
+            cfg,
+            dry_run,
+            poll_interval_sec,
+            wait_for_arm,
+            max_bars,
+            skip_bar_wait,
+        )
+        return
 
     log.info("=== SweepBot Multi-Pair Portfolio Runner Starting ===")
     log.info("Mode: %s | Symbols: %s", "DRY RUN" if dry_run else "LIVE", ", ".join(symbol_list))
@@ -395,3 +420,208 @@ def _close_all_open(broker: BrokerBase, session_tickets: list[str]) -> None:
             broker.close_position(ticket)
         for pos in broker.get_open_positions():
             broker.close_position(pos["ticket"])
+
+
+def _run_scalping_live(
+    broker: BrokerBase,
+    symbols: list[str],
+    cfg: Config,
+    dry_run: bool,
+    poll_interval_sec: float,
+    wait_for_arm: bool,
+    max_bars: Optional[int],
+    skip_bar_wait: bool,
+) -> None:
+    """Run the selectable M1 scalper against the same paper/live broker API."""
+    from dataclasses import replace
+
+    from sweepbot.risk import build_order
+    from sweepbot.strategy_scalp import latest_scalp_signal, scalping_execution_config
+
+    now = _now_ist()
+    trade_date = trading_day_label(now)
+    if trade_date.weekday() >= 5:
+        log.info("Forex market is closed for the weekend; no scalping session started.")
+        return
+    session = get_session_times(trade_date)
+    scalp_start = now.normalize() + pd.Timedelta(
+        hours=cfg.scalp_session_start_h, minutes=cfg.scalp_session_start_m
+    )
+    entry_end = session.entry_start_ist if cfg.scalp_end_at_ny_open else session.time_exit_ist
+    time_exit = session.time_exit_ist
+
+    if wait_for_arm and now < scalp_start:
+        log.info("Waiting until M5 scalping session opens at %s IST.", scalp_start.strftime("%H:%M"))
+        while _now_ist() < scalp_start:
+            time.sleep(min(5.0, max(0.1, (scalp_start - _now_ist()).total_seconds())))
+    if _now_ist() >= time_exit:
+        log.info("Scalping session has ended for today.")
+        return
+
+    cfg_map = {
+        sym: replace(
+            Config.for_symbol(sym),
+            strategy_mode="scalping",
+            risk_per_trade_pct=cfg.risk_per_trade_pct,
+            daily_loss_kill_pct=cfg.daily_loss_kill_pct,
+            max_open_positions=cfg.max_open_positions,
+            scalp_tf_minutes=cfg.scalp_tf_minutes,
+            scalp_lookback_bars=cfg.scalp_lookback_bars,
+            scalp_sweep_min_pips=cfg.scalp_sweep_min_pips,
+            scalp_stop_buffer_pips=cfg.scalp_stop_buffer_pips,
+            scalp_min_stop_pips=cfg.scalp_min_stop_pips,
+            scalp_max_stop_pips=cfg.scalp_max_stop_pips,
+            scalp_target_r=cfg.scalp_target_r,
+            scalp_max_holding_minutes=cfg.scalp_max_holding_minutes,
+            scalp_max_trades_per_day=cfg.scalp_max_trades_per_day,
+            scalp_session_start_h=cfg.scalp_session_start_h,
+            scalp_session_start_m=cfg.scalp_session_start_m,
+            scalp_end_at_ny_open=cfg.scalp_end_at_ny_open,
+            scalp_min_rejection_ratio=cfg.scalp_min_rejection_ratio,
+        )
+        for sym in symbols
+    }
+
+    start_balance = broker.get_account_balance()
+    kill_threshold = start_balance * (1.0 - cfg.daily_loss_kill_pct / 100.0)
+    trades_today = {sym: 0 for sym in symbols}
+    last_seen: dict[str, pd.Timestamp] = {}
+    session_tickets: set[str] = set()
+    from sweepbot.live.notify import TelegramNotifier
+    notifier = TelegramNotifier(
+        bot_token=getattr(cfg, "telegram_bot_token", None),
+        chat_id=getattr(cfg, "telegram_chat_id", None),
+    )
+
+    log.info(
+        "M%d sweep-reject scalping started | symbols=%s | risk=%.2f%% | target=%.2fR | max hold=%d min | entries until %s IST",
+        cfg.scalp_tf_minutes,
+        ", ".join(symbols),
+        cfg.risk_per_trade_pct,
+        cfg.scalp_target_r,
+        cfg.scalp_max_holding_minutes,
+        entry_end.strftime("%H:%M"),
+    )
+    bar_count = 0
+    while max_bars is None or bar_count < max_bars:
+        now = _now_ist()
+        if now >= time_exit:
+            log.info("Scalping session exit reached; closing positions.")
+            _close_scalp_positions(broker, session_tickets)
+            break
+        if broker.get_account_balance() <= kill_threshold:
+            log.error("Scalping daily loss kill switch triggered.")
+            _close_scalp_positions(broker, session_tickets)
+            break
+
+        if hasattr(broker, "check_sl_tp"):
+            for ticket in broker.check_sl_tp(notifier=notifier):
+                session_tickets.discard(ticket)
+
+        # Close stale scalp positions opened by this session only.
+        for position in broker.get_open_positions():
+            if position["ticket"] not in session_tickets:
+                continue
+            opened = position.get("open_time")
+            if opened is None:
+                continue
+            opened_at = pd.Timestamp(opened)
+            if opened_at.tzinfo is None:
+                opened_at = opened_at.tz_localize(TZ_IST)
+            if (now - opened_at.tz_convert(TZ_IST)).total_seconds() >= cfg.scalp_max_holding_minutes * 60:
+                log.info("Maximum holding time reached for %s; closing.", position["ticket"])
+                broker.close_position(position["ticket"])
+                session_tickets.discard(position["ticket"])
+
+        if now >= entry_end and not session_tickets:
+            log.info("Scalping entry window ended (%s IST) with no open positions; session finished.", entry_end.strftime("%H:%M"))
+            break
+
+        if not skip_bar_wait:
+            next_close = _next_m1_close(now)
+            while _now_ist() < next_close:
+                time.sleep(min(poll_interval_sec, max(0.05, (next_close - _now_ist()).total_seconds())))
+
+        now = _now_ist()
+        if now >= time_exit:
+            _close_scalp_positions(broker, session_tickets)
+            break
+        if now >= entry_end:
+            bar_count += 1
+            continue
+
+        closed_before = now.floor("min").tz_convert("UTC")
+        if closed_before.minute % cfg.scalp_tf_minutes != 0:
+            bar_count += 1
+            continue
+
+        for sym in symbols:
+            cfg_s = cfg_map[sym]
+            if trades_today[sym] >= cfg_s.scalp_max_trades_per_day:
+                continue
+            if len(broker.get_open_positions()) >= cfg.max_open_positions:
+                break
+            if broker.get_open_positions(symbol=sym):
+                continue
+            if hasattr(broker, "has_recovered_positions_for") and broker.has_recovered_positions_for(sym):
+                log.warning("Blocking scalp entry for %s while a recovered position is open.", sym)
+                continue
+
+            bar_count_needed = max(250, (cfg_s.scalp_lookback_bars + 10) * cfg_s.scalp_tf_minutes)
+            bars = broker.get_m1_bars(sym, count=bar_count_needed)
+            if bars.empty:
+                log.warning("No recent M1 bars returned for %s.", sym)
+                continue
+            closed_bars = bars.loc[bars.index < closed_before]
+            if closed_bars.empty:
+                continue
+            bar_time = closed_bars.index[-1]
+            if last_seen.get(sym) == closed_before:
+                continue
+            last_seen[sym] = closed_before
+            if (closed_before - bar_time).total_seconds() > 120:
+                log.warning("Latest completed M1 bar for %s is stale; skipping signal check.", sym)
+                continue
+
+            signal = latest_scalp_signal(closed_bars, cfg_s)
+            if signal is None or signal.entry_bar_time.tz_convert("UTC") != closed_before:
+                continue
+            if dry_run:
+                log.info("[DRY RUN] M1 scalp signal on %s: %s", sym, signal)
+                continue
+
+            try:
+                bid = broker.get_current_bid(sym)
+            except Exception as exc:
+                log.error("Failed to get bid for %s: %s", sym, exc)
+                continue
+            order_cfg = scalping_execution_config(cfg_s)
+            order = build_order(signal, bid, broker.get_account_balance(), order_cfg)
+            if order is None:
+                log.info("Scalp signal on %s skipped because stop distance is outside bounds.", sym)
+                continue
+            ticket = broker.place_order(order)
+            if ticket:
+                session_tickets.add(ticket)
+                trades_today[sym] += 1
+                log.info(
+                    "[SCALP] %s %s %.2fL | %.2fR target | max %d min | %d/%d today",
+                    sym,
+                    order.direction.name,
+                    order.lot_size,
+                    cfg_s.scalp_target_r,
+                    cfg_s.scalp_max_holding_minutes,
+                    trades_today[sym],
+                    cfg_s.scalp_max_trades_per_day,
+                )
+                if notifier.is_enabled:
+                    notifier.notify_order(order, ticket)
+
+        bar_count += 1
+
+
+def _close_scalp_positions(broker: BrokerBase, tickets: set[str]) -> None:
+    """Close positions opened by this scalping session, not unrelated account trades."""
+    for position in broker.get_open_positions():
+        if position["ticket"] in tickets:
+            broker.close_position(position["ticket"])

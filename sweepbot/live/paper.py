@@ -80,7 +80,9 @@ class PaperBroker(BrokerBase):
 
     def get_current_bid(self, symbol: str) -> float:
         if self._mt5 is not None:
-            tick = self._mt5.symbol_info_tick(symbol)
+            from sweepbot.live.mt5 import resolve_mt5_symbol
+            actual_sym = resolve_mt5_symbol(self._mt5, symbol)
+            tick = self._mt5.symbol_info_tick(actual_sym)
             if tick:
                 return float(tick.bid)
         raise RuntimeError(f"No MT5 price feed available for {symbol}")
@@ -183,8 +185,10 @@ class PaperBroker(BrokerBase):
     def get_m1_bars(self, symbol: str, count: int) -> pd.DataFrame:
         if self._mt5 is None:
             raise RuntimeError("No MT5 module available")
+        from sweepbot.live.mt5 import resolve_mt5_symbol
         mt5 = self._mt5
-        rates = mt5.copy_rates_from_pos(symbol, mt5.TIMEFRAME_M1, 0, count)
+        actual_sym = resolve_mt5_symbol(mt5, symbol)
+        rates = mt5.copy_rates_from_pos(actual_sym, mt5.TIMEFRAME_M1, 0, count)
         if rates is None:
             return pd.DataFrame()
         df = pd.DataFrame(rates)

@@ -1,0 +1,120 @@
+from dataclasses import replace
+import pandas as pd
+import pytest
+
+from sweepbot.config import Config, TZ_IST
+from sweepbot.engine.scalping import run_scalping_backtest
+from sweepbot.strategy import Direction
+from sweepbot.strategy_scalp import latest_scalp_signal, scalp_signals
+
+
+def _sweep_reject_m1_bars(
+    start_ist: str = "2025-06-10 10:00:00",
+    add_incomplete_tail: bool = False,
+) -> pd.DataFrame:
+    """
+    Build synthetic M1 bars (41 M5 bars = 205 minutes) where:
+      - Bars 0..37 consolidate between 1.1000 and 1.1020
+      - M5 bar 38 sweeps below 1.1000 (low 1.0997, >= 1.5 pips) and closes at 1.0999
+      - M5 bar 39 closes bullish back above 1.1000 (1.1003, > open) -> LONG signal!
+      - M5 bar 40+ runs up to hit 2.5R TP
+    """
+    start_utc = pd.Timestamp(start_ist, tz=TZ_IST).tz_convert("UTC")
+    rows = []
+
+    def add_m5_bar(o: float, h: float, l: float, c: float, n_min: int = 5):
+        for m in range(n_min):
+            bar_o = o if m == 0 else c
+            bar_h = h if m == 2 else max(o, c)
+            bar_l = l if m == 1 else min(o, c)
+            bar_c = c if m == n_min - 1 else (o + c) / 2.0
+            rows.append({
+                "open": bar_o,
+                "high": bar_h,
+                "low": bar_l,
+                "close": bar_c,
+                "tick_volume": 50,
+            })
+
+    # 38 consolidation M5 bars: rolling low = 1.1000, rolling high = 1.1020
+    for i in range(38):
+        if i % 2 == 0:
+            add_m5_bar(1.1005, 1.1020, 1.1000, 1.1012)
+        else:
+            add_m5_bar(1.1012, 1.1018, 1.1002, 1.1008)
+
+    # Bar 38 (sweep bar): low = 1.0996 (4 pips below 1.1000), close = 1.0999 (below 1.1000)
+    add_m5_bar(1.1008, 1.1008, 1.0996, 1.0999)
+
+    # Bar 39 (confirmation bar): bullish close back above 1.1000 -> entry at bar 40
+    # Risk from ~1.1005 to (1.0996 - 0.0001) = 10 pips (inside [7, 20] pips)
+    add_m5_bar(1.0999, 1.1006, 1.0998, 1.1005)
+
+    # Bar 40+ (target hit at 2.5R -> ~1.1032)
+    add_m5_bar(1.1005, 1.1038, 1.1003, 1.1035)
+    add_m5_bar(1.1035, 1.1040, 1.1030, 1.1038)
+
+    if add_incomplete_tail:
+        rows.append({
+            "open": 1.1038,
+            "high": 1.1039,
+            "low": 1.1037,
+            "close": 1.1038,
+            "tick_volume": 10,
+        })
+
+    index = pd.date_range(start_utc, periods=len(rows), freq="min")
+    return pd.DataFrame(rows, index=index)
+
+
+class TestM5ScalpSignals:
+    def test_detects_m5_two_candle_sweep_reject_for_next_bar(self):
+        bars = _sweep_reject_m1_bars()
+        cfg = Config(strategy_mode="scalping")
+
+        # Up to end of bar 39 (40 M5 bars * 5 = 200 M1 bars)
+        signal = latest_scalp_signal(bars.iloc[:200], cfg)
+
+        assert signal is not None
+        assert signal.direction == Direction.LONG
+        assert signal.pattern == "m5_sweep_reject"
+        assert signal.level_name == "M5_SR2"
+        assert signal.extreme == pytest.approx(1.0996)
+        assert signal.entry_bar_time == (bars.index[195] + pd.Timedelta(minutes=5)).tz_convert(TZ_IST)
+
+    def test_does_not_signal_before_confirmation_bar_completes(self):
+        bars = _sweep_reject_m1_bars()
+        cfg = Config(strategy_mode="scalping")
+
+        # 198 M1 bars leaves M5 bar 39 incomplete (only 3 minutes closed)
+        signal = latest_scalp_signal(bars.iloc[:198], cfg)
+
+        assert signal is None
+
+    def test_blocks_entries_at_or_after_ny_open_when_configured(self):
+        # Start so bar 40 opens at 17:30 IST (NY open on summer date 2025-06-10)
+        bars = _sweep_reject_m1_bars(start_ist="2025-06-10 14:10:00")
+        cfg_london_only = Config(strategy_mode="scalping", scalp_end_at_ny_open=True)
+        cfg_full_session = Config(strategy_mode="scalping", scalp_end_at_ny_open=False)
+
+        assert scalp_signals(bars, cfg_london_only) == []
+        assert len(scalp_signals(bars, cfg_full_session)) == 1
+
+    def test_backtest_uses_scalp_target_and_shared_cost_model(self, capsys):
+        bars = _sweep_reject_m1_bars()
+        cfg = Config(strategy_mode="scalping", risk_per_trade_pct=1.0)
+
+        trades, metrics = run_scalping_backtest(
+            bars,
+            cfg=cfg,
+            print_log=False,
+            title="Scalp test",
+        )
+        capsys.readouterr()
+
+        assert len(trades) == 1
+        assert trades[0].order.signal.pattern == "m5_sweep_reject"
+        assert trades[0].exit_reason.name == "TARGET"
+        assert trades[0].gross_r == pytest.approx(cfg.scalp_target_r)
+        assert trades[0].net_r < trades[0].gross_r
+        assert metrics.trade_count == 1

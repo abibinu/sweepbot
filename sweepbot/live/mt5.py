@@ -23,12 +23,42 @@ from typing import Optional
 
 import pandas as pd
 
-from sweepbot.config import CFG, PIP, TZ_IST, TZ_UTC
+from sweepbot.config import CFG, PIP, TZ_IST, TZ_UTC, pip_size
 from sweepbot.live.broker_base import BrokerBase
 from sweepbot.risk import OrderSpec, pip_value_usd_per_lot
 from sweepbot.strategy import Direction
 
 log = logging.getLogger(__name__)
+
+
+def resolve_mt5_symbol(mt5_module, symbol: str) -> str:
+    """Resolve base symbol (e.g. 'EURUSD') to broker tradable symbol (e.g. 'EURUSD+')."""
+    if mt5_module is None:
+        return symbol
+    try:
+        info = mt5_module.symbol_info(symbol)
+        full_mode = getattr(mt5_module, "SYMBOL_TRADE_MODE_FULL", 4)
+        if info and getattr(info, "trade_mode", None) == full_mode:
+            if not getattr(info, "visible", True):
+                mt5_module.symbol_select(symbol, True)
+            return symbol
+
+        all_syms = mt5_module.symbols_get()
+        if isinstance(all_syms, (list, tuple)):
+            base = symbol.strip().upper()
+            candidates = [
+                s.name for s in all_syms
+                if getattr(s, "trade_mode", None) == full_mode
+                and isinstance(getattr(s, "name", None), str)
+                and (s.name == base or s.name.startswith(base) or base in s.name)
+            ]
+            if candidates:
+                best = min(candidates, key=lambda name: len(name))
+                mt5_module.symbol_select(best, True)
+                return best
+    except Exception:
+        pass
+    return symbol
 
 
 class MT5Broker(BrokerBase):
@@ -142,29 +172,7 @@ class MT5Broker(BrokerBase):
         """Resolve base symbol (e.g. 'EURUSD') to broker tradable symbol (e.g. 'EURUSD+')."""
         if not self._connected or self._mt5 is None:
             return symbol
-        try:
-            info = self._mt5.symbol_info(symbol)
-            full_mode = getattr(self._mt5, 'SYMBOL_TRADE_MODE_FULL', 4)
-            if info and getattr(info, 'trade_mode', None) == full_mode:
-                if not getattr(info, 'visible', True):
-                    self._mt5.symbol_select(symbol, True)
-                return symbol
-
-            all_syms = self._mt5.symbols_get()
-            if all_syms:
-                base = symbol.strip().upper()
-                candidates = [
-                    s.name for s in all_syms
-                    if getattr(s, 'trade_mode', None) == full_mode
-                    and (s.name == base or s.name.startswith(base) or base in s.name)
-                ]
-                if candidates:
-                    best = min(candidates, key=lambda name: len(name))
-                    self._mt5.symbol_select(best, True)
-                    return best
-        except Exception:
-            pass
-        return symbol
+        return resolve_mt5_symbol(self._mt5, symbol)
 
     def get_account_balance(self) -> float:
         self._require_connection()
@@ -424,10 +432,11 @@ class MT5Broker(BrokerBase):
                         new_sl = order.entry_price - buf
 
                 if new_sl is not None:
+                    actual_sym = self.resolve_symbol(sym)
                     request = {
                         "action": mt5.TRADE_ACTION_SLTP,
                         "position": int(ticket),
-                        "symbol": sym,
+                        "symbol": actual_sym,
                         "sl": new_sl,
                         "tp": pos["tp"],
                     }

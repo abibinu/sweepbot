@@ -36,7 +36,7 @@ def _setup_logging(verbose: bool) -> None:
 @click.option("--verbose", "-v", is_flag=True, default=False, help="Enable debug logging.")
 @click.pass_context
 def main(ctx: click.Context, verbose: bool) -> None:
-    """SweepBot — EURUSD NY-open sweep-and-reject automated trading bot."""
+    """SweepBot — automated M1 scalping and NY-open sweep strategies."""
     ctx.ensure_object(dict)
     ctx.obj["verbose"] = verbose
     _setup_logging(verbose)
@@ -54,9 +54,11 @@ def main(ctx: click.Context, verbose: bool) -> None:
 @click.option("--risk-pct", default=None, type=float,
               help="Override risk_per_trade_pct (e.g. 0.5)")
 @click.option("--symbol", default="EURUSD", show_default=True, help="Forex symbol (e.g. EURUSD, GBPUSD, USDJPY)")
+@click.option("--strategy", type=click.Choice(["sweep", "scalping"]), default="sweep",
+              show_default=True, help="Strategy profile")
 @click.option("--early-only/--all-window", "early_only", default=True, help="Restrict entries before 19:00 IST / 09:30 NY cash open")
 @click.pass_context
-def backtest(ctx, start, end, csv_path, balance, no_log, out_csv, risk_pct, symbol, early_only):
+def backtest(ctx, start, end, csv_path, balance, no_log, out_csv, risk_pct, symbol, strategy, early_only):
     """Run a backtest over historical M1 data."""
     import dataclasses
     from sweepbot.config import CFG, Config
@@ -69,7 +71,10 @@ def backtest(ctx, start, end, csv_path, balance, no_log, out_csv, risk_pct, symb
 
     if len(symbols) == 1:
         sym = symbols[0]
-        overrides = {"early_entries_only": early_only}
+        overrides = {"early_entries_only": early_only, "strategy_mode": strategy}
+        if strategy == "scalping":
+            overrides["risk_per_trade_pct"] = 0.5
+            overrides["enable_breakeven"] = False
         if risk_pct is not None:
             overrides["risk_per_trade_pct"] = risk_pct
             console.print(f"[yellow][!] risk_per_trade_pct overridden to {risk_pct}%[/yellow]")
@@ -110,7 +115,10 @@ def backtest(ctx, start, end, csv_path, balance, no_log, out_csv, risk_pct, symb
         symbol_summaries = {}
 
         for sym in symbols:
-            overrides = {"early_entries_only": early_only}
+            overrides = {"early_entries_only": early_only, "strategy_mode": strategy}
+            if strategy == "scalping":
+                overrides["risk_per_trade_pct"] = 0.5
+                overrides["enable_breakeven"] = False
             if risk_pct is not None:
                 overrides["risk_per_trade_pct"] = risk_pct
             cfg_sym = Config(symbol=sym, **overrides)
@@ -217,6 +225,8 @@ def verify_tz(ctx, csv_path):
 @main.command()
 @click.option("--mode", type=click.Choice(["paper", "live"]), default="paper",
               show_default=True, help="Trading mode")
+@click.option("--strategy", type=click.Choice(["sweep", "scalping"]), default="sweep",
+              show_default=True, help="Strategy profile")
 @click.option("--dry-run", is_flag=True, default=False,
               help="Detect signals but do NOT place orders")
 @click.option("--symbol", default="EURUSD,GBPUSD,USDJPY,AUDUSD,USDCAD", show_default=True,
@@ -224,26 +234,38 @@ def verify_tz(ctx, csv_path):
 @click.option("--early-only/--all-window", "early_only", default=True,
               help="Restrict entries before 19:00 IST / 09:30 NY cash open")
 @click.option("--risk-pct", default=None, type=float,
-              help="Risk per trade as % of equity (default: 0.25%)")
+              help="Risk per trade as % equity (default: 0.25% sweep / 0.50% scalping)")
 @click.option("--max-positions", default=None, type=int,
               help="Max concurrent open positions across portfolio (default: 3)")
 @click.option("--skip-wait", is_flag=True, default=False,
-              help="Skip waiting for 17:25 IST arm time and start immediately")
+              help="Skip waiting for the strategy's session start time")
 @click.option("--tg-token", default=None, help="Telegram bot token")
 @click.option("--tg-chat-id", default=None, help="Telegram chat ID")
 @click.option("--login", default=None, type=int, help="MT5 account login")
 @click.option("--password", default=None, help="MT5 account password")
 @click.option("--server", default=None, help="MT5 broker server")
 @click.pass_context
-def live(ctx, mode, dry_run, symbol, early_only, risk_pct, max_positions, skip_wait, tg_token, tg_chat_id, login, password, server):
+def live(ctx, mode, strategy, dry_run, symbol, early_only, risk_pct, max_positions, skip_wait, tg_token, tg_chat_id, login, password, server):
     """Run the live / paper trading session."""
+    if strategy == "scalping" and mode == "live" and not dry_run:
+        raise click.ClickException(
+            "Live execution is disabled for the experimental scalping profile. "
+            "Use --mode paper or --dry-run until it passes out-of-sample and forward validation."
+        )
     import dataclasses
     from sweepbot.config import CFG
 
     symbols = [s.strip().upper() for s in symbol.split(",") if s.strip()]
     primary_symbol = symbols[0] if symbols else "EURUSD"
 
-    overrides = {"symbol": primary_symbol, "early_entries_only": early_only}
+    overrides = {
+        "symbol": primary_symbol,
+        "early_entries_only": early_only,
+        "strategy_mode": strategy,
+    }
+    if strategy == "scalping":
+        overrides["risk_per_trade_pct"] = 0.5
+        overrides["enable_breakeven"] = False
     if risk_pct is not None:
         overrides["risk_per_trade_pct"] = risk_pct
     if max_positions is not None:
@@ -263,7 +285,10 @@ def live(ctx, mode, dry_run, symbol, early_only, risk_pct, max_positions, skip_w
         })
     cfg = dataclasses.replace(CFG, **overrides)
 
-    console.print(f"[bold cyan]Starting SweepBot [{mode.upper()}] mode for {len(symbols)} symbol(s): {', '.join(symbols)}[/bold cyan]")
+    console.print(
+        f"[bold cyan]Starting SweepBot [{mode.upper()} / {strategy.upper()}] "
+        f"for {len(symbols)} symbol(s): {', '.join(symbols)}[/bold cyan]"
+    )
     if dry_run:
         console.print("[yellow][!] DRY RUN -- no real orders will be placed[/yellow]")
 

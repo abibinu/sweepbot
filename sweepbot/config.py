@@ -77,6 +77,7 @@ SYMBOL_PROFILES: dict[str, dict] = {
 class Config:
     # ── Symbol ───────────────────────────────────────────────────────────────
     symbol: str = "EURUSD"
+    strategy_mode: str = "sweep"
 
     @property
     def pip(self) -> float:
@@ -124,6 +125,22 @@ class Config:
     max_stop_pips: Optional[float] = None
     target_r: float = 2.5
     max_trades_per_day: int = 2
+    max_holding_minutes: Optional[int] = None
+
+    # ── M5 London sweep-and-reject scalping profile ────────────────────────────
+    scalp_tf_minutes: int = 5
+    scalp_lookback_bars: int = 36
+    scalp_sweep_min_pips: float = 1.5
+    scalp_stop_buffer_pips: float = 1.0
+    scalp_min_stop_pips: float = 7.0
+    scalp_max_stop_pips: float = 20.0
+    scalp_target_r: float = 2.5
+    scalp_max_holding_minutes: int = 180
+    scalp_max_trades_per_day: int = 5
+    scalp_session_start_h: int = 12
+    scalp_session_start_m: int = 30
+    scalp_end_at_ny_open: bool = True
+    scalp_min_rejection_ratio: float = 0.0
 
     # ── Strategy fine-tuning (SDD Section 8 refinement) ──────────────────────
     # Require rejection candle to close in trade direction (bullish for LONG, bearish for SHORT)
@@ -146,6 +163,8 @@ class Config:
     enable_bar_zero_seed: bool = True
 
     def __post_init__(self) -> None:
+        if self.strategy_mode not in {"sweep", "scalping"}:
+            raise ValueError("strategy_mode must be 'sweep' or 'scalping'")
         profile = SYMBOL_PROFILES.get(self.symbol.upper(), SYMBOL_PROFILES["EURUSD"])
         if self.sweep_min_pips is None:
             object.__setattr__(self, "sweep_min_pips", profile["sweep_min_pips"])

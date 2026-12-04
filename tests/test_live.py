@@ -76,6 +76,19 @@ class TestPaperBroker:
         assert len(broker.get_open_positions("EURUSD")) == 0
         assert len(broker._closed_trades) == 1
 
+    def test_scalping_live_execution_requires_paper_broker(self):
+        from dataclasses import replace
+        from sweepbot.live.runner import run_live
+
+        with pytest.raises(RuntimeError, match="Live orders are disabled"):
+            run_live(
+                broker=MagicMock(),
+                symbols=["EURUSD"],
+                cfg=replace(CFG, strategy_mode="scalping"),
+                dry_run=False,
+                wait_for_arm=False,
+            )
+
 
 class TestMT5StateRecovery:
     """CRITICAL requirement in SDD §9: State Recovery prevents double-firing."""
@@ -454,3 +467,54 @@ class TestTelegramNotifier:
         ok = notifier.send_message("Hello world")
         assert ok is True
         mock_urlopen.assert_called_once()
+
+
+class TestMT5Breakeven:
+    def test_check_sl_tp_trails_breakeven_with_resolved_symbol(self):
+        mock_mt5 = MagicMock()
+        mock_mt5.TRADE_RETCODE_DONE = 10009
+        mock_mt5.TRADE_ACTION_SLTP = 6
+        mock_mt5.SYMBOL_TRADE_MODE_FULL = 4
+        mock_mt5.ORDER_TYPE_BUY = 0
+
+        mock_sym = MagicMock()
+        mock_sym.name = "EURUSD+"
+        mock_sym.trade_mode = 4
+        mock_mt5.symbol_info.return_value = MagicMock(trade_mode=0)
+        mock_mt5.symbols_get.return_value = [mock_sym]
+
+        mock_pos = MagicMock()
+        mock_pos.ticket = 777111
+        mock_pos.symbol = "EURUSD+"
+        mock_pos.type = 0
+        mock_pos.volume = 0.50
+        mock_pos.price_open = 1.0900
+        mock_pos.sl = 1.0880
+        mock_pos.tp = 1.0950
+        mock_pos.time = 1749550000
+        mock_mt5.positions_get.return_value = [mock_pos]
+
+        # +1.2R on 20p stop = +24 pips -> 1.0924 triggers breakeven
+        mock_tick = MagicMock(bid=1.0925, ask=1.0926)
+        mock_mt5.symbol_info_tick.return_value = mock_tick
+        mock_mt5.order_send.return_value = MagicMock(retcode=10009)
+
+        broker = MT5Broker(cfg=CFG)
+        broker._mt5 = mock_mt5
+        broker._connected = True
+        broker._active_orders["777111"] = _make_dummy_order(
+            direction=Direction.LONG,
+            symbol="EURUSD",
+            entry_price=1.0900,
+            stop_price=1.0880,
+            target_price=1.0950,
+            risk_pips=20.0,
+        )
+
+        broker.check_sl_tp()
+
+        assert "777111" in broker._breakeven_active
+        req = mock_mt5.order_send.call_args[0][0]
+        assert req["action"] == 6
+        assert req["symbol"] == "EURUSD+"
+        assert req["sl"] == pytest.approx(1.09002, abs=1e-5)

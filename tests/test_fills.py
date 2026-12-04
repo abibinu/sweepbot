@@ -11,6 +11,7 @@ Verifies:
   - Early vs Late entry tagging (19:00 IST summer / 20:00 IST winter threshold)
 """
 import datetime as dt
+from dataclasses import replace
 import pytest
 import pandas as pd
 from zoneinfo import ZoneInfo
@@ -156,6 +157,27 @@ class TestSimulateFillLong:
 
 
 class TestSimulateFillShort:
+    def test_short_stop_accounts_for_ask_spread(self):
+        trade_date = dt.date(2025, 6, 10)
+        entry_time = pd.Timestamp("2025-06-10 18:00:00", tz=TZ_IST)
+        order = _make_order(
+            direction=Direction.SHORT,
+            entry_price=1.0900,
+            stop_price=1.0910,
+            target_price=1.0880,
+            entry_bar_ist=entry_time,
+        )
+        entry_utc = entry_time.tz_convert(TZ_UTC)
+        df = _make_m1_df([
+            (str(entry_utc), 1.0900, 1.0909, 1.0895, 1.0900),
+        ])
+
+        result = simulate_fill(order, df, trade_date, replace(CFG, spread_pips=2.0))
+
+        assert result is not None
+        assert result.exit_reason == ExitReason.STOP
+        assert result.gross_r == pytest.approx(-1.0)
+
     def test_short_target_hit(self):
         trade_date = dt.date(2025, 6, 10)
         entry_time_ist = pd.Timestamp("2025-06-10 18:00:00", tz=TZ_IST)
@@ -234,6 +256,30 @@ class TestTimeExitAndLateEntry:
         assert res.is_early_entry is False  # 19:15 is late entry
         # Gross R = (1.0910 - 1.0900) / 0.0020 = +0.50R
         assert res.gross_r == pytest.approx(0.50)
+
+    def test_scalping_max_holding_time_exits_after_configured_minutes(self):
+        trade_date = dt.date(2025, 6, 10)
+        entry_time = pd.Timestamp("2025-06-10 18:00:00", tz=TZ_IST)
+        order = _make_order(
+            direction=Direction.LONG,
+            entry_price=1.0900,
+            stop_price=1.0880,
+            target_price=1.0940,
+            entry_bar_ist=entry_time,
+        )
+        entry_utc = entry_time.tz_convert(TZ_UTC)
+        bars = [
+            (str(entry_utc + pd.Timedelta(minutes=i)), 1.0900, 1.0905, 1.0895, 1.0901)
+            for i in range(4)
+        ]
+        df = _make_m1_df(bars)
+
+        result = simulate_fill(order, df, trade_date, replace(CFG, max_holding_minutes=2))
+
+        assert result is not None
+        assert result.exit_reason == ExitReason.TIME
+        assert result.exit_time == entry_time + pd.Timedelta(minutes=2)
+        assert result.exit_price == pytest.approx(1.0901)
 
 
 class TestDynamicBreakeven:

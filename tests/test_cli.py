@@ -30,6 +30,17 @@ class TestCli:
         assert "live" in result.output
         assert "verify-tz" in result.output
 
+    def test_scalping_live_orders_are_blocked_until_validated(self):
+        result = CliRunner().invoke(main, [
+            "live",
+            "--strategy", "scalping",
+            "--mode", "live",
+            "--symbol", "EURUSD",
+        ])
+
+        assert result.exit_code != 0
+        assert "Live execution is disabled" in result.output
+
     def test_backtest_with_csv(self):
         # Generate synthetic day data and save as CSV
         rows = _generate_synthetic_day("2025-06-10")

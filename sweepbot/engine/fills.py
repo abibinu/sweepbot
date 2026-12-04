@@ -93,9 +93,15 @@ def simulate_fill(
     stop_price = order.stop_price
     target_price = order.target_price
 
+    if not m1_df_utc.index.is_monotonic_increasing:
+        raise ValueError("M1 data index must be sorted in ascending time order")
+
     sess = get_session_times(trade_date)
-    time_exit = sess.time_exit_ist.tz_convert("UTC")
     entry_bar_time_utc = order.signal.entry_bar_time.tz_convert("UTC")
+    time_exit = sess.time_exit_ist.tz_convert("UTC")
+    if cfg.max_holding_minutes is not None:
+        holding_exit = entry_bar_time_utc + pd.Timedelta(minutes=cfg.max_holding_minutes)
+        time_exit = min(time_exit, holding_exit)
     entry_bar_ist = order.signal.entry_bar_time.tz_convert(TZ_IST)
 
     # Threshold for early/late entry tracking (SDD §7: 19:00 summer / 20:00 winter)
@@ -103,8 +109,9 @@ def simulate_fill(
     is_early_entry = entry_bar_time_utc < late_threshold
 
     # Walk M1 bars from entry bar onward (excluding 21:30 IST bar and beyond)
-    mask = (m1_df_utc.index >= entry_bar_time_utc) & (m1_df_utc.index < time_exit)
-    sim_bars = m1_df_utc.loc[mask]
+    start_idx = m1_df_utc.index.searchsorted(entry_bar_time_utc, side="left")
+    end_idx = m1_df_utc.index.searchsorted(time_exit, side="left")
+    sim_bars = m1_df_utc.iloc[start_idx:end_idx]
 
     if sim_bars.empty:
         log.warning("No M1 bars available for fill simulation on %s", trade_date)
@@ -122,8 +129,9 @@ def simulate_fill(
             stop_hit = bar["low"] <= current_stop
             target_hit = bar["high"] >= target_price
         else:
-            stop_hit = bar["high"] >= current_stop
-            target_hit = bar["low"] <= target_price
+            # M1 OHLC prices are bid-side; short exits execute on the ask.
+            stop_hit = bar["high"] + cfg.spread_pips * pip >= current_stop
+            target_hit = bar["low"] + cfg.spread_pips * pip <= target_price
 
         # SDD §2.8: if both touched in same bar → count as stop (worst case)
         if stop_hit and target_hit:
@@ -144,7 +152,8 @@ def simulate_fill(
                         is_breakeven_active = True
                         current_stop = entry_price + cfg.breakeven_buffer_pips * pip
                 else:
-                    mfe_r = (entry_price - bar["low"]) / risk_dist
+                    ask_low = bar["low"] + cfg.spread_pips * pip
+                    mfe_r = (entry_price - ask_low) / risk_dist
                     if mfe_r >= cfg.breakeven_trigger_r:
                         is_breakeven_active = True
                         current_stop = entry_price - cfg.breakeven_buffer_pips * pip
@@ -173,7 +182,7 @@ def simulate_fill(
         exit_p = float(last_bar["close"])
     else:
         # Buy at ask = bid + spread
-        exit_p = float(last_bar["close"]) + cfg.spread_pips * PIP
+        exit_p = float(last_bar["close"]) + cfg.spread_pips * pip
 
     gross_r = _calc_gross_r(direction, entry_price, exit_p, stop_price)
     comm_r = commission_in_r(order.commission_usd, order.risk_amount_usd)

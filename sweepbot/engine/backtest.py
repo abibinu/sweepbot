@@ -69,6 +69,17 @@ def run_backtest(
     -------
     (list[TradeResult], MetricsResult)
     """
+    if getattr(cfg, "strategy_mode", "sweep") == "scalping":
+        from sweepbot.engine.scalping import run_scalping_backtest
+        return run_scalping_backtest(
+            m1_df_utc,
+            account_balance=account_balance,
+            cfg=cfg,
+            print_log=print_log,
+            save_csv=save_csv,
+            title=title,
+        )
+
     log.info("=== %s ===", title)
     log.info("Bars: %d  |  Dates: %s -> %s",
              len(m1_df_utc),

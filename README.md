@@ -118,6 +118,24 @@ Run a backtest on other supported symbols (e.g., GBPUSD or USDJPY):
 sweepbot backtest --start 2025-01-01 --end 2025-12-31 --symbol GBPUSD
 ```
 
+Run the M5 London sweep-and-reject scalping profile:
+```bash
+sweepbot backtest --start 2024-01-02 --end 2026-10-25 --symbol EURUSD,GBPUSD,USDJPY --strategy scalping --risk-pct 1.0
+```
+
+The configured scalping profile resamples M1 bars into completed M5 bars during the London session
+(`12:30 IST` up to New York open at `17:30 IST` summer / `18:30 IST` winter, with zero overlap against the NY sweep strategy),
+detecting two-candle rolling 3-hour (`36` M5 bars) liquidity sweeps >= `1.5` pips with confirming rejection candle closes,
+`7.0–20.0` pip stop bounds (plus `1.0` pip buffer), a `2.5R` target, a `180`-minute maximum holding time,
+and up to `5` trades per symbol/day. In the cached `2024-01-02 -> 2026-10-25` test at `1.0%` risk per trade:
+- **3-Pair London Core (`EURUSD, GBPUSD, USDJPY`)**: `1,013` trades, `36.8%` WR, `+0.096R` avg net (`+97.647R` total net, `27.32R` max DD, 95% CI `[+0.004, +0.189]`).
+  - `EURUSD`: `166` trades, `38.0%` WR, `+19.81R`
+  - `GBPUSD`: `342` trades, `37.4%` WR, `+45.69R`
+  - `USDJPY`: `505` trades, `36.0%` WR, `+32.15R`
+- **All 5 Pairs (`EURUSD, GBPUSD, USDJPY, AUDUSD, USDCAD`)**: `1,193` trades, `36.9%` WR, `+0.069R` avg net (`+82.215R` total net, `29.67R` max DD).
+
+Real scalping orders remain guarded behind paper/dry-run mode until you complete live-tick forward validation in paper mode (`--mode paper --strategy scalping`) with your target broker's live spreads and execution latency.
+
 Run a multi-pair portfolio backtest across EURUSD and GBPUSD:
 ```bash
 sweepbot backtest --start 2024-01-01 --end 2026-10-29 --symbol EURUSD,GBPUSD --out-csv portfolio_trades.csv
@@ -155,6 +173,13 @@ Run in paper trading mode (tracks positions virtually using live prices):
 ```bash
 sweepbot live --mode paper --symbol EURUSD
 ```
+
+Run the M5 scalper in paper mode (recommended before any live use):
+```bash
+sweepbot live --mode paper --strategy scalping --symbol EURUSD,GBPUSD,USDJPY
+```
+
+This is an M5 intraday scalping strategy (evaluating completed M5 bars from live MT5 M1 streams), not true tick-level high-frequency trading. Validate it in paper mode with the target broker's live spreads and slippage before unlocking real orders.
 
 Run in live mode with order execution:
 ```bash
