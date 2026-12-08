@@ -730,3 +730,33 @@ class TestContinuousDaemonAndMT5Resilience:
         assert "&lt;bad &amp; broken&gt;" in payloads[2]
         assert "SWEEPBOT PROCESS TERMINATED" in payloads[3]
         assert "&lt;Ctrl+C&gt;" in payloads[3]
+
+    def test_telegram_retries_with_certifi_on_windows_ssl_verify_failure(self, monkeypatch):
+        from sweepbot.live.notify import TelegramNotifier
+        import json
+        import ssl
+        import urllib.error
+
+        notifier = TelegramNotifier(bot_token="tok", chat_id="123")
+        calls = []
+
+        class Resp:
+            def read(self):
+                return b'{"ok": true}'
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        def fake_urlopen(req, timeout=5, context=None):
+            calls.append(context)
+            if context is None:
+                raise urllib.error.URLError(ssl.SSLCertVerificationError("self-signed certificate in certificate chain"))
+            return Resp()
+
+        monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+        ok = notifier.send_message("Hello SSL retry")
+        assert ok is True
+        assert len(calls) == 2
+        assert calls[0] is None
+        assert calls[1] is not None

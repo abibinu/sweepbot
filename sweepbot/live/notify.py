@@ -18,6 +18,8 @@ from __future__ import annotations
 import html
 import json
 import logging
+import ssl
+import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Optional
@@ -26,6 +28,20 @@ from sweepbot.config import Config
 from sweepbot.risk import OrderSpec
 
 log = logging.getLogger(__name__)
+
+
+def _certifi_ssl_context() -> Optional[ssl.SSLContext]:
+    """Return an SSLContext backed by Mozilla CA bundle for fresh Windows Server VMs."""
+    try:
+        import certifi
+        return ssl.create_default_context(cafile=certifi.where())
+    except Exception:
+        pass
+    try:
+        from pip._vendor import certifi as pip_certifi  # type: ignore[import-not-found]
+        return ssl.create_default_context(cafile=pip_certifi.where())
+    except Exception:
+        return None
 
 
 class TelegramNotifier:
@@ -58,9 +74,18 @@ class TelegramNotifier:
                 data=data,
                 headers={"Content-Type": "application/json", "User-Agent": "SweepBot/1.0"},
             )
-            with urllib.request.urlopen(req, timeout=5) as resp:
-                res = json.loads(resp.read().decode())
-                return bool(res.get("ok"))
+            try:
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    res = json.loads(resp.read().decode())
+                    return bool(res.get("ok"))
+            except urllib.error.URLError as ssl_err:
+                if isinstance(getattr(ssl_err, "reason", None), ssl.SSLError):
+                    ctx = _certifi_ssl_context()
+                    if ctx is not None:
+                        with urllib.request.urlopen(req, timeout=5, context=ctx) as resp:
+                            res = json.loads(resp.read().decode())
+                            return bool(res.get("ok"))
+                raise
         except urllib.error.HTTPError as e:
             err_body = e.read().decode("utf-8", errors="ignore")
             log.warning("[TELEGRAM] HTTP Error %d: %s", e.code, err_body)
