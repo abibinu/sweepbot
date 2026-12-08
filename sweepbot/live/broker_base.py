@@ -63,5 +63,5 @@ class BrokerBase(ABC):
 
     def get_ask(self, symbol: str) -> float:
         """Default: ask = bid + spread. Adapters may override."""
-        from sweepbot.config import CFG, PIP
-        return self.get_current_bid(symbol) + CFG.spread_pips * PIP
+        from sweepbot.config import CFG, pip_size
+        return self.get_current_bid(symbol) + CFG.spread_pips * pip_size(symbol)

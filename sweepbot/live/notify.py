@@ -6,12 +6,16 @@ Telegram notifications for live/paper trading events.
 Sends instant updates for:
   - Session startup & armed symbols
   - Order entry / fill confirmation
-  - Dynamic breakeven trailing trigger (+1.3R)
+  - Dynamic breakeven trailing trigger
   - Trade close (TP, SL, Time Exit, P&L in USD and R)
   - Daily loss kill switch alert
+  - Session standby / next wake time
+  - MT5 connection health & recovery
+  - Program errors & termination alerts
 """
 from __future__ import annotations
 
+import html
 import json
 import logging
 import urllib.parse
@@ -98,12 +102,19 @@ class TelegramNotifier:
         )
         self.send_message(msg)
 
-    def notify_breakeven(self, symbol: str, ticket: str, new_sl: float) -> None:
+    def notify_breakeven(
+        self,
+        symbol: str,
+        ticket: str,
+        new_sl: float,
+        trigger_r: Optional[float] = None,
+    ) -> None:
+        trig_text = f"+{trigger_r:.1f}R reached" if trigger_r is not None else "breakeven reached"
         msg = (
             f"<b>Dynamic Breakeven Trailed</b>\n"
-            f"<b>Symbol:</b> {symbol}\n"
-            f"<b>Ticket:</b> {ticket}\n"
-            f"<b>New SL:</b> {new_sl:.5f} (+1.3R reached, risk removed)"
+            f"<b>Symbol:</b> {html.escape(symbol)}\n"
+            f"<b>Ticket:</b> {html.escape(str(ticket))}\n"
+            f"<b>New SL:</b> {new_sl:.5f} ({trig_text}, risk removed)"
         )
         self.send_message(msg)
 
@@ -131,6 +142,64 @@ class TelegramNotifier:
         msg = (
             f"<b>KILL SWITCH TRIGGERED</b>\n"
             f"Current Balance: ${current_balance:,.2f} <= ${threshold:,.2f}\n"
-            f"All positions closed. Trading halted."
+            f"All positions closed. Standing by until next trading day."
+        )
+        self.send_message(msg)
+
+    def notify_session_end(
+        self,
+        date_str: str,
+        strategy: str,
+        trades_taken: int,
+        equity: float,
+        reason: str,
+        next_session_str: Optional[str] = None,
+    ) -> None:
+        next_line = (
+            f"\n<b>Next Session Wake:</b> {html.escape(next_session_str)}"
+            if next_session_str
+            else ""
+        )
+        msg = (
+            f"<b>SweepBot Session Standby</b>\n"
+            f"<b>Date:</b> {html.escape(date_str)}\n"
+            f"<b>Strategy:</b> {html.escape(strategy.upper())}\n"
+            f"<b>Reason:</b> {html.escape(reason)}\n"
+            f"<b>Trades Taken:</b> {trades_taken}\n"
+            f"<b>Current Equity:</b> ${equity:,.2f}"
+            f"{next_line}"
+        )
+        self.send_message(msg)
+
+    def notify_connection(self, status: str, details: str = "") -> None:
+        det_line = f"\n<b>Details:</b> {html.escape(details)}" if details else ""
+        msg = (
+            f"<b>MT5 Connection Status</b>\n"
+            f"<b>Status:</b> {html.escape(status)}"
+            f"{det_line}"
+        )
+        self.send_message(msg)
+
+    def notify_error(self, context: str, error_msg: str) -> None:
+        msg = (
+            f"<b>SweepBot Warning / Recoverable Error</b>\n"
+            f"<b>Context:</b> {html.escape(context)}\n"
+            f"<b>Error:</b> {html.escape(error_msg)}"
+        )
+        self.send_message(msg)
+
+    def notify_termination(
+        self,
+        reason: str,
+        mode: str,
+        strategy: str,
+        details: str = "",
+    ) -> None:
+        det_line = f"\n<b>Details:</b> {html.escape(details)}" if details else ""
+        msg = (
+            f"<b>SWEEPBOT PROCESS TERMINATED</b>\n"
+            f"<b>Mode:</b> {html.escape(mode.upper())} / {html.escape(strategy.upper())}\n"
+            f"<b>Reason:</b> {html.escape(reason)}"
+            f"{det_line}"
         )
         self.send_message(msg)

@@ -12,7 +12,11 @@ Commands:
 """
 from __future__ import annotations
 
+import datetime as dt
 import logging
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+import signal
 import sys
 
 import click
@@ -23,12 +27,36 @@ console = Console()
 
 
 def _setup_logging(verbose: bool) -> None:
+    from sweepbot.config import TZ_IST
+
     level = logging.DEBUG if verbose else logging.INFO
+    handlers: list[logging.Handler] = [RichHandler(console=console, rich_tracebacks=True)]
+
+    try:
+        log_dir = Path("logs")
+        log_dir.mkdir(parents=True, exist_ok=True)
+        fh = RotatingFileHandler(
+            log_dir / "sweepbot.log",
+            maxBytes=5_000_000,
+            backupCount=5,
+            encoding="utf-8",
+        )
+        fmt = logging.Formatter(
+            "%(asctime)s IST [%(levelname)s] %(name)s: %(message)s",
+            datefmt="%Y-%m-%d %H:%M:%S",
+        )
+        fmt.converter = lambda secs: dt.datetime.fromtimestamp(secs, tz=TZ_IST).timetuple()
+        fh.setFormatter(fmt)
+        handlers.append(fh)
+    except OSError:
+        pass
+
     logging.basicConfig(
         level=level,
         format="%(message)s",
         datefmt="[%X]",
-        handlers=[RichHandler(console=console, rich_tracebacks=True)],
+        handlers=handlers,
+        force=True,
     )
 
 
@@ -245,17 +273,22 @@ def verify_tz(ctx, csv_path):
 @click.option("--max-positions", default=None, type=int,
               help="Max concurrent open positions across portfolio (default: 3)")
 @click.option("--skip-wait", is_flag=True, default=False,
-              help="Skip waiting for the strategy's session start time")
+              help="Skip waiting for the strategy's initial session start time")
+@click.option("--once", is_flag=True, default=False,
+              help="Run a single session and exit instead of sleeping until next session")
 @click.option("--tg-token", default=None, help="Telegram bot token")
 @click.option("--tg-chat-id", default=None, help="Telegram chat ID")
 @click.option("--login", default=None, type=int, help="MT5 account login")
 @click.option("--password", default=None, help="MT5 account password")
 @click.option("--server", default=None, help="MT5 broker server")
+@click.option("--mt5-path", default=None, help="Path to MT5 terminal64.exe")
 @click.pass_context
-def live(ctx, mode, strategy, dry_run, symbol, early_only, risk_pct, max_positions, skip_wait, tg_token, tg_chat_id, login, password, server):
-    """Run the live / paper trading session."""
+def live(ctx, mode, strategy, dry_run, symbol, early_only, risk_pct, max_positions, skip_wait, once, tg_token, tg_chat_id, login, password, server, mt5_path):
+    """Run the live / paper trading session continuously (or single-session with --once)."""
     import dataclasses
+    import os
     from sweepbot.config import CFG
+    from sweepbot.live.notify import TelegramNotifier
 
     symbols = [s.strip().upper() for s in symbol.split(",") if s.strip()]
     primary_symbol = symbols[0] if symbols else "EURUSD"
@@ -271,50 +304,131 @@ def live(ctx, mode, strategy, dry_run, symbol, early_only, risk_pct, max_positio
         overrides["risk_per_trade_pct"] = risk_pct
     if max_positions is not None:
         overrides["max_open_positions"] = max_positions
-    import os
     token = tg_token or os.environ.get("TELEGRAM_BOT_TOKEN")
     chat = tg_chat_id or os.environ.get("TELEGRAM_CHAT_ID")
     if token:
         overrides["telegram_bot_token"] = token
     if chat:
         overrides["telegram_chat_id"] = chat
-    if login or password or server:
-        overrides.update({
-            "mt5_login": login or CFG.mt5_login,
-            "mt5_password": password or CFG.mt5_password,
-            "mt5_server": server or CFG.mt5_server,
-        })
+    if login is not None:
+        overrides["mt5_login"] = login
+    if password is not None:
+        overrides["mt5_password"] = password
+    if server is not None:
+        overrides["mt5_server"] = server
+    if mt5_path is not None:
+        overrides["mt5_path"] = mt5_path
     cfg = dataclasses.replace(CFG, **overrides)
+
+    notifier = TelegramNotifier(
+        bot_token=getattr(cfg, "telegram_bot_token", None),
+        chat_id=getattr(cfg, "telegram_chat_id", None),
+    )
 
     console.print(
         f"[bold cyan]Starting SweepBot [{mode.upper()} / {strategy.upper()}] "
-        f"for {len(symbols)} symbol(s): {', '.join(symbols)}[/bold cyan]"
+        f"for {len(symbols)} symbol(s): {', '.join(symbols)} "
+        f"({'ONCE' if once else 'CONTINUOUS 24/7'})[/bold cyan]"
     )
     if dry_run:
         console.print("[yellow][!] DRY RUN -- no real orders will be placed[/yellow]")
 
-    # Connect to MT5
-    if mode == "paper":
-        from sweepbot.live.mt5 import MT5Broker
-        from sweepbot.live.paper import PaperBroker
-        mt5_broker = MT5Broker(cfg=cfg)
-        if not mt5_broker.connect():
-            console.print("[red]Failed to connect to MT5[/red]")
-            sys.exit(1)
-        broker = PaperBroker(mt5_module=mt5_broker._mt5, cfg=cfg)
-    else:
-        from sweepbot.live.mt5 import MT5Broker
-        broker = MT5Broker(cfg=cfg)
-        if not broker.connect():
-            console.print("[red]Failed to connect to MT5[/red]")
-            sys.exit(1)
+    # Track OS signals (Ctrl+C, SIGTERM, Windows SIGBREAK) for clean Telegram shutdown alert
+    term_reason = {"label": None}
 
+    def _handle_signal(signum, _frame):
+        try:
+            sig_name = signal.Signals(signum).name
+        except Exception:
+            sig_name = str(signum)
+        term_reason["label"] = f"OS Signal received ({sig_name})"
+        raise KeyboardInterrupt(term_reason["label"])
+
+    prev_handlers: dict[int, object] = {}
+    for sig_name in ("SIGINT", "SIGTERM", "SIGBREAK"):
+        sig_obj = getattr(signal, sig_name, None)
+        if sig_obj is not None:
+            try:
+                prev_handlers[sig_obj] = signal.getsignal(sig_obj)
+                signal.signal(sig_obj, _handle_signal)
+            except (OSError, RuntimeError, ValueError):
+                pass
+
+    broker = None
+    mt5_broker = None
     try:
+        if mode == "paper":
+            from sweepbot.live.mt5 import MT5Broker
+            from sweepbot.live.paper import PaperBroker
+            mt5_broker = MT5Broker(cfg=cfg)
+            if not mt5_broker.connect():
+                console.print("[red]Failed to connect to MT5[/red]")
+                if notifier.is_enabled:
+                    notifier.notify_termination(
+                        reason="MT5 initialization failed",
+                        mode=mode,
+                        strategy=strategy,
+                        details="Check MT5 terminal running, login credentials, and mt5_path.",
+                    )
+                sys.exit(1)
+            broker = PaperBroker(mt5_module=mt5_broker._mt5, cfg=cfg)
+        else:
+            from sweepbot.live.mt5 import MT5Broker
+            broker = MT5Broker(cfg=cfg)
+            if not broker.connect():
+                console.print("[red]Failed to connect to MT5[/red]")
+                if notifier.is_enabled:
+                    notifier.notify_termination(
+                        reason="MT5 initialization failed",
+                        mode=mode,
+                        strategy=strategy,
+                        details="Check MT5 terminal running, login credentials, and mt5_path.",
+                    )
+                sys.exit(1)
+
         from sweepbot.live.runner import run_live
-        run_live(broker, symbols=symbols, cfg=cfg, dry_run=dry_run, wait_for_arm=not skip_wait)
+        run_kwargs = dict(
+            symbols=symbols,
+            cfg=cfg,
+            dry_run=dry_run,
+            wait_for_arm=not skip_wait,
+        )
+        if once:
+            run_kwargs["continuous"] = False
+        run_live(broker, **run_kwargs)
+        if notifier.is_enabled:
+            notifier.notify_termination(
+                reason="Session finished normally (--once)" if once else "Runner exited normally",
+                mode=mode,
+                strategy=strategy,
+            )
+    except KeyboardInterrupt:
+        reason = term_reason["label"] or "Interrupted by user (Ctrl+C)"
+        logging.getLogger(__name__).warning("SweepBot terminating: %s", reason)
+        if notifier.is_enabled:
+            notifier.notify_termination(reason=reason, mode=mode, strategy=strategy)
+    except SystemExit:
+        raise
+    except Exception as exc:
+        logging.getLogger(__name__).exception("SweepBot terminated with fatal error: %s", exc)
+        if notifier.is_enabled:
+            notifier.notify_termination(
+                reason="Fatal unhandled exception",
+                mode=mode,
+                strategy=strategy,
+                details=f"{type(exc).__name__}: {exc}",
+            )
+        raise
     finally:
-        if hasattr(broker, "disconnect"):
+        for sig_obj, prev in prev_handlers.items():
+            try:
+                signal.signal(sig_obj, prev)
+            except (OSError, RuntimeError, ValueError):
+                pass
+        if broker is not None and hasattr(broker, "disconnect"):
             broker.disconnect()
+        elif mode == "paper" and mt5_broker is not None:
+            mt5_broker.disconnect()
         console.print("[bold]Session finished.[/bold]")
 
 

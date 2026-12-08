@@ -69,3 +69,40 @@ class TestConfigSymbolProfiles:
         assert cfg.sweep_min_pips == 2.5
         assert cfg.min_stop_pips == 9.0
         assert cfg.excluded_levels == ("LonL", "LonH")
+
+
+class TestConfigCredentialLoading:
+    def test_loads_mt5_and_telegram_from_local_config_and_env(self, monkeypatch):
+        monkeypatch.delenv("MT5_LOGIN", raising=False)
+        monkeypatch.delenv("MT5_PASSWORD", raising=False)
+        monkeypatch.delenv("MT5_SERVER", raising=False)
+        monkeypatch.delenv("MT5_PATH", raising=False)
+        monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
+        monkeypatch.delenv("TELEGRAM_CHAT_ID", raising=False)
+
+        monkeypatch.setattr(
+            "sweepbot.config.load_local_config",
+            lambda: {
+                "mt5_login": "1234567",
+                "mt5_password": "secret_json_pw",
+                "mt5_server": "VantageInternational-Demo",
+                "mt5_path": r"C:\MT5\terminal64.exe",
+                "telegram_bot_token": "tok_json",
+                "telegram_chat_id": 998877,
+            },
+        )
+        cfg = Config()
+        assert cfg.mt5_login == 1234567
+        assert cfg.mt5_password == "secret_json_pw"
+        assert cfg.mt5_server == "VantageInternational-Demo"
+        assert cfg.mt5_path == r"C:\MT5\terminal64.exe"
+        assert cfg.telegram_bot_token == "tok_json"
+        assert cfg.telegram_chat_id == "998877"
+
+        # Environment variables take precedence over config.json, and explicit args override both
+        monkeypatch.setenv("MT5_LOGIN", "7654321")
+        monkeypatch.setenv("MT5_SERVER", "Env-Server")
+        cfg_env = Config(mt5_password="explicit_pw")
+        assert cfg_env.mt5_login == 7654321
+        assert cfg_env.mt5_server == "Env-Server"
+        assert cfg_env.mt5_password == "explicit_pw"

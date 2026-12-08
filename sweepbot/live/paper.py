@@ -54,6 +54,22 @@ class PaperBroker(BrokerBase):
         self._balance: float = initial_balance
         self._initial_balance: float = initial_balance
 
+    def ensure_connected(self, max_retries: int = 3, retry_delay_sec: float = 5.0) -> bool:
+        """Verify underlying MT5 price feed connection when available."""
+        if self._mt5 is None:
+            return True
+        try:
+            t_info = self._mt5.terminal_info()
+            if t_info is not None and getattr(t_info, "connected", True):
+                return True
+        except Exception:
+            pass
+        import time
+        from sweepbot.live.mt5 import MT5Broker
+        tmp = MT5Broker(cfg=self.cfg)
+        tmp._mt5 = self._mt5
+        return tmp.ensure_connected(max_retries=max_retries, retry_delay_sec=retry_delay_sec)
+
     # ── BrokerBase implementation ─────────────────────────────────────────────
 
     def get_account_balance(self) -> float:
@@ -229,14 +245,20 @@ class PaperBroker(BrokerBase):
                         pos.breakeven_active = True
                         log.info("[BREAKEVEN] %s %s moved to %.5f", pos.symbol, ticket, pos.sl)
                         if notifier and hasattr(notifier, "notify_breakeven"):
-                            notifier.notify_breakeven(pos.symbol, ticket, pos.sl)
+                            notifier.notify_breakeven(
+                                pos.symbol, ticket, pos.sl,
+                                trigger_r=getattr(self.cfg, "breakeven_trigger_r", None),
+                            )
                 else:  # SHORT
                     if ask <= pos.open_price - trigger_dist:
                         pos.sl = pos.open_price - buf
                         pos.breakeven_active = True
                         log.info("[BREAKEVEN] %s %s moved to %.5f", pos.symbol, ticket, pos.sl)
                         if notifier and hasattr(notifier, "notify_breakeven"):
-                            notifier.notify_breakeven(pos.symbol, ticket, pos.sl)
+                            notifier.notify_breakeven(
+                                pos.symbol, ticket, pos.sl,
+                                trigger_r=getattr(self.cfg, "breakeven_trigger_r", None),
+                            )
 
             # 2. Check SL / TP Hit
             if pos.direction == Direction.LONG:

@@ -129,3 +129,86 @@ class TestCli:
         assert "Running multi-pair portfolio backtest" in result.output
         assert "EURUSD" in result.output
         assert "GBPUSD" in result.output
+
+    def test_live_once_flag_and_mt5_path_notifies_termination(self, monkeypatch):
+        captured = {}
+        term_calls = []
+
+        class DummyBroker:
+            def __init__(self, cfg):
+                captured["cfg"] = cfg
+            def connect(self):
+                return True
+            def disconnect(self):
+                captured["disconnected"] = True
+
+        monkeypatch.setattr("sweepbot.live.mt5.MT5Broker", DummyBroker)
+        monkeypatch.setattr(
+            "sweepbot.live.runner.run_live",
+            lambda broker, symbols, cfg, dry_run, wait_for_arm, continuous=True: captured.update({
+                "continuous": continuous,
+                "mt5_path": cfg.mt5_path,
+            }),
+        )
+        monkeypatch.setattr(
+            "sweepbot.live.notify.TelegramNotifier.notify_termination",
+            lambda self, reason, mode, strategy, details="": term_calls.append((reason, mode, strategy, details)),
+        )
+
+        result = CliRunner().invoke(main, [
+            "live",
+            "--strategy", "scalping",
+            "--mode", "live",
+            "--symbol", "EURUSD",
+            "--once",
+            "--mt5-path", r"C:\MT5\terminal64.exe",
+            "--tg-token", "tok",
+            "--tg-chat-id", "chat",
+        ])
+
+        assert result.exit_code == 0
+        assert captured["continuous"] is False
+        assert captured["mt5_path"] == r"C:\MT5\terminal64.exe"
+        assert captured["disconnected"] is True
+        assert term_calls == [("Session finished normally (--once)", "live", "scalping", "")]
+
+    def test_live_connect_failure_and_interrupt_notify_termination(self, monkeypatch):
+        term_calls = []
+        monkeypatch.setattr(
+            "sweepbot.live.notify.TelegramNotifier.notify_termination",
+            lambda self, reason, mode, strategy, details="": term_calls.append((reason, mode, strategy)),
+        )
+
+        class FailConnectBroker:
+            def __init__(self, cfg):
+                pass
+            def connect(self):
+                return False
+
+        monkeypatch.setattr("sweepbot.live.mt5.MT5Broker", FailConnectBroker)
+        res_fail = CliRunner().invoke(main, [
+            "live", "--mode", "live", "--strategy", "scalping",
+            "--tg-token", "tok", "--tg-chat-id", "chat",
+        ])
+        assert res_fail.exit_code == 1
+        assert ("MT5 initialization failed", "live", "scalping") in term_calls
+
+        class OkBroker:
+            def __init__(self, cfg):
+                pass
+            def connect(self):
+                return True
+            def disconnect(self):
+                pass
+
+        monkeypatch.setattr("sweepbot.live.mt5.MT5Broker", OkBroker)
+        monkeypatch.setattr(
+            "sweepbot.live.runner.run_live",
+            lambda *args, **kwargs: (_ for _ in ()).throw(KeyboardInterrupt("Ctrl+C")),
+        )
+        res_int = CliRunner().invoke(main, [
+            "live", "--mode", "live", "--strategy", "sweep",
+            "--tg-token", "tok", "--tg-chat-id", "chat",
+        ])
+        assert res_int.exit_code == 0
+        assert any("Interrupted" in r for r, _, _ in term_calls)

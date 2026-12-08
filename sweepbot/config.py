@@ -176,11 +176,41 @@ class Config:
         if self.excluded_levels is None:
             object.__setattr__(self, "excluded_levels", profile["excluded_levels"])
 
+        import os
         local_cfg = load_local_config()
-        if self.telegram_bot_token is None and local_cfg.get("telegram_bot_token"):
-            object.__setattr__(self, "telegram_bot_token", local_cfg["telegram_bot_token"])
-        if self.telegram_chat_id is None and local_cfg.get("telegram_chat_id"):
-            object.__setattr__(self, "telegram_chat_id", str(local_cfg["telegram_chat_id"]))
+
+        if self.telegram_bot_token is None:
+            token = os.environ.get("TELEGRAM_BOT_TOKEN") or local_cfg.get("telegram_bot_token")
+            if token:
+                object.__setattr__(self, "telegram_bot_token", str(token))
+
+        if self.telegram_chat_id is None:
+            chat_id = os.environ.get("TELEGRAM_CHAT_ID") or local_cfg.get("telegram_chat_id")
+            if chat_id:
+                object.__setattr__(self, "telegram_chat_id", str(chat_id))
+
+        if self.mt5_login is None:
+            raw_login = os.environ.get("MT5_LOGIN") or local_cfg.get("mt5_login")
+            if raw_login not in (None, ""):
+                try:
+                    object.__setattr__(self, "mt5_login", int(raw_login))
+                except (TypeError, ValueError):
+                    pass
+
+        if self.mt5_password is None:
+            pwd = os.environ.get("MT5_PASSWORD") or local_cfg.get("mt5_password")
+            if pwd:
+                object.__setattr__(self, "mt5_password", str(pwd))
+
+        if self.mt5_server is None:
+            srv = os.environ.get("MT5_SERVER") or local_cfg.get("mt5_server")
+            if srv:
+                object.__setattr__(self, "mt5_server", str(srv))
+
+        if self.mt5_path is None:
+            mt5_p = os.environ.get("MT5_PATH") or local_cfg.get("mt5_path")
+            if mt5_p:
+                object.__setattr__(self, "mt5_path", str(mt5_p))
 
     @classmethod
     def for_symbol(cls, symbol: str, **overrides) -> "Config":
@@ -209,9 +239,10 @@ class Config:
     lot_step: float = 0.01
 
     # ── MT5 connection ───────────────────────────────────────────────────────
-    mt5_login: int | None = None       # Filled from env / CLI
+    mt5_login: int | None = None       # Filled from env / config.json / CLI
     mt5_password: str | None = None
     mt5_server: str | None = None
+    mt5_path: Optional[str] = None     # Optional terminal64.exe path on Windows VM
 
     # ── Telegram notifications ───────────────────────────────────────────────
     telegram_bot_token: Optional[str] = None

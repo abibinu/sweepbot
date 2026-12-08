@@ -535,3 +535,198 @@ class TestMT5Breakeven:
         assert len(positions) == 1
         assert positions[0]["symbol"] == "EURUSD+"
         mock_mt5.positions_get.assert_called_with(symbol="EURUSD+")
+
+
+class TestContinuousDaemonAndMT5Resilience:
+    def test_next_trading_session_after_hours_and_weekend_rollover(self):
+        from dataclasses import replace
+        from sweepbot.live.runner import _next_trading_session
+
+        scalp_cfg = replace(CFG, strategy_mode="scalping")
+
+        # 21:43 IST Tuesday is past 18:30 IST winter entry cutoff -> rolls to Wednesday 12:30 IST
+        tue_night = pd.Timestamp("2026-12-08 21:43:00", tz=TZ_IST)
+        sess_date, start_ist, entry_end, _ = _next_trading_session(tue_night, "scalping", scalp_cfg)
+        assert sess_date.isoformat() == "2026-12-09"
+        assert start_ist == pd.Timestamp("2026-12-09 12:30:00", tz=TZ_IST)
+        assert entry_end == pd.Timestamp("2026-12-09 18:30:00", tz=TZ_IST)
+
+        # Friday night -> skips Sat/Sun to Monday 12:30 IST
+        fri_night = pd.Timestamp("2026-12-11 19:00:00", tz=TZ_IST)
+        sess_date_mon, start_mon, _, _ = _next_trading_session(fri_night, "scalping", scalp_cfg)
+        assert sess_date_mon.isoformat() == "2026-12-14"
+        assert sess_date_mon.weekday() == 0
+        assert start_mon == pd.Timestamp("2026-12-14 12:30:00", tz=TZ_IST)
+
+        # Kill switch at 14:30 IST with after_date=Tue must NOT re-arm on Tue
+        tue_midday = pd.Timestamp("2026-12-08 14:30:00", tz=TZ_IST)
+        sess_after_kill, _, _, _ = _next_trading_session(
+            tue_midday, "scalping", scalp_cfg, after_date=tue_midday.date()
+        )
+        assert sess_after_kill.isoformat() == "2026-12-09"
+
+        # Sweep mode after 22:30 IST winter exit -> rolls to next weekday 18:25 IST
+        sweep_cfg = replace(CFG, strategy_mode="sweep")
+        tue_late_sweep = pd.Timestamp("2026-12-08 22:45:00", tz=TZ_IST)
+        sw_date, sw_start, _, sw_exit = _next_trading_session(tue_late_sweep, "sweep", sweep_cfg)
+        assert sw_date.isoformat() == "2026-12-09"
+        assert sw_start == pd.Timestamp("2026-12-09 18:25:00", tz=TZ_IST)
+        assert sw_exit == pd.Timestamp("2026-12-09 22:30:00", tz=TZ_IST)
+
+    def test_continuous_loop_sleeps_across_sessions_and_handles_transient_errors(self, monkeypatch):
+        import datetime as dt
+        from dataclasses import replace
+        from sweepbot.live import runner
+
+        cfg = replace(
+            CFG,
+            strategy_mode="scalping",
+            telegram_bot_token="tok",
+            telegram_chat_id="chat",
+        )
+        slept_targets = []
+        sent_messages = []
+
+        monkeypatch.setattr(runner, "_now_ist", lambda: pd.Timestamp("2026-12-08 21:45:00", tz=TZ_IST))
+        monkeypatch.setattr(runner, "_sleep_until", lambda target, **kw: slept_targets.append(target))
+        monkeypatch.setattr(runner.time, "sleep", lambda _sec: None)
+
+        call_count = {"n": 0}
+
+        def fake_session(broker, symbols, c, dry_run, poll, wait_arm, max_b, skip_bw, notifier):
+            call_count["n"] += 1
+            if call_count["n"] == 1:
+                raise ConnectionError("Temporary MT5 glitch")
+            if call_count["n"] == 2:
+                return dt.date(2026, 12, 9), "entry-window-ended", 1, 10250.0
+            raise KeyboardInterrupt("Stop test loop")
+
+        class FakeNotifier:
+            is_enabled = True
+
+            def notify_connection(self, status, details=""):
+                sent_messages.append(("conn", status, details))
+
+            def notify_error(self, context, error_msg):
+                sent_messages.append(("error", context, error_msg))
+
+            def notify_session_end(self, **kwargs):
+                sent_messages.append(("session_end", kwargs["reason"], kwargs["next_session_str"]))
+
+        fake_broker = MagicMock()
+        fake_broker.ensure_connected.return_value = True
+
+        with pytest.raises(KeyboardInterrupt):
+            runner._run_continuous_loop(
+                broker=fake_broker,
+                symbol_list=["EURUSD"],
+                cfg=cfg,
+                dry_run=False,
+                poll_interval_sec=0.01,
+                wait_for_arm=True,
+                skip_bar_wait=True,
+                strategy_mode="scalping",
+                session_fn=fake_session,
+                notifier=FakeNotifier(),
+            )
+
+        assert call_count["n"] == 3
+        assert len(slept_targets) >= 2
+        assert any(m[0] == "error" and "Temporary MT5 glitch" in m[2] for m in sent_messages)
+        assert any(m[0] == "session_end" and m[1] == "entry-window-ended" for m in sent_messages)
+
+    def test_mt5_ensure_connected_reconnects_without_locking_own_orders(self):
+        from dataclasses import replace
+
+        cfg = replace(CFG, mt5_login=111, mt5_password="pw", mt5_server="Srv", mt5_path=r"C:\MT5\terminal64.exe")
+        mock_mt5 = MagicMock()
+        # First terminal_info() check fails (dropped connection), then reconnect succeeds
+        mock_mt5.terminal_info.side_effect = [
+            None,
+            MagicMock(connected=True, trade_allowed=True),
+        ]
+        mock_mt5.initialize.return_value = True
+
+        # Active own order already open in MT5 should not be added to _recovered_tickets
+        own_pos = MagicMock()
+        own_pos.ticket = 555001
+        own_pos.symbol = "EURUSD"
+        own_pos.type = 0
+        own_pos.volume = 0.10
+        own_pos.price_open = 1.0900
+        own_pos.sl = 1.0880
+        own_pos.tp = 1.0950
+        own_pos.time = 1749550000
+        mock_mt5.positions_get.return_value = [own_pos]
+
+        broker = MT5Broker(cfg=cfg)
+        broker._mt5 = mock_mt5
+        broker._connected = True
+        broker._active_orders["555001"] = _make_dummy_order()
+
+        ok = broker.ensure_connected(max_retries=2, retry_delay_sec=0.0)
+        assert ok is True
+        mock_mt5.shutdown.assert_called_once()
+        mock_mt5.initialize.assert_called_with(
+            path=r"C:\MT5\terminal64.exe",
+            login=111,
+            password="pw",
+            server="Srv",
+        )
+        assert "555001" not in broker._recovered_tickets
+
+    def test_mt5_close_position_rounds_price(self):
+        mock_mt5 = MagicMock()
+        mock_mt5.ORDER_TYPE_BUY = 0
+        mock_mt5.ORDER_TYPE_SELL = 1
+        mock_mt5.TRADE_ACTION_DEAL = 1
+        mock_mt5.ORDER_TIME_GTC = 0
+        mock_mt5.ORDER_FILLING_IOC = 1
+        mock_mt5.TRADE_RETCODE_DONE = 10009
+
+        pos = MagicMock(ticket=888, symbol="USDJPY", type=0, volume=0.25)
+        mock_mt5.positions_get.return_value = [pos]
+        mock_mt5.symbol_info.return_value = MagicMock(digits=3)
+        mock_mt5.symbol_info_tick.return_value = MagicMock(bid=150.12349, ask=150.12549)
+        mock_mt5.order_send.return_value = MagicMock(retcode=10009, price=150.123)
+
+        broker = MT5Broker(cfg=CFG)
+        broker._mt5 = mock_mt5
+        broker._connected = True
+
+        assert broker.close_position("888") is True
+        sent_req = mock_mt5.order_send.call_args[0][0]
+        assert sent_req["price"] == 150.123
+
+    def test_telegram_lifecycle_notifications_escape_html(self, monkeypatch):
+        from sweepbot.live.notify import TelegramNotifier
+        import json
+
+        payloads = []
+
+        class Resp:
+            def read(self):
+                return b'{"ok": true}'
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        def fake_urlopen(req, timeout=5):
+            payloads.append(json.loads(req.data.decode("utf-8"))["text"])
+            return Resp()
+
+        monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+
+        notifier = TelegramNotifier(bot_token="tok", chat_id="123")
+        notifier.notify_breakeven("EURUSD", "11", 1.09002, trigger_r=1.2)
+        notifier.notify_session_end("2026-12-08", "scalping", 2, 10250.5, "entry-window-ended", "2026-12-09 12:30 IST")
+        notifier.notify_error("Feed", "ValueError: <bad & broken>")
+        notifier.notify_termination("Interrupted", "live", "scalping", details="<Ctrl+C>")
+
+        assert len(payloads) == 4
+        assert "+1.2R reached" in payloads[0]
+        assert "2026-12-09 12:30 IST" in payloads[1]
+        assert "&lt;bad &amp; broken&gt;" in payloads[2]
+        assert "SWEEPBOT PROCESS TERMINATED" in payloads[3]
+        assert "&lt;Ctrl+C&gt;" in payloads[3]

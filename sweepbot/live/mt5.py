@@ -83,6 +83,18 @@ class MT5Broker(BrokerBase):
 
     # ── Connection lifecycle ──────────────────────────────────────────────────
 
+    def _mt5_init_kwargs(self) -> dict:
+        kwargs = {}
+        if getattr(self.cfg, "mt5_path", None):
+            kwargs["path"] = self.cfg.mt5_path
+        if self.cfg.mt5_login:
+            kwargs["login"] = self.cfg.mt5_login
+        if self.cfg.mt5_password:
+            kwargs["password"] = self.cfg.mt5_password
+        if self.cfg.mt5_server:
+            kwargs["server"] = self.cfg.mt5_server
+        return kwargs
+
     def connect(self) -> bool:
         """Initialize MT5 connection. Returns True if successful."""
         try:
@@ -91,14 +103,7 @@ class MT5Broker(BrokerBase):
         except ImportError as e:
             raise ImportError("MetaTrader5 package not installed") from e
 
-        kwargs = {}
-        if self.cfg.mt5_login:
-            kwargs["login"] = self.cfg.mt5_login
-        if self.cfg.mt5_password:
-            kwargs["password"] = self.cfg.mt5_password
-        if self.cfg.mt5_server:
-            kwargs["server"] = self.cfg.mt5_server
-
+        kwargs = self._mt5_init_kwargs()
         if not self._mt5.initialize(**kwargs):
             log.error("MT5 initialize() failed: %s", self._mt5.last_error())
             return False
@@ -117,6 +122,50 @@ class MT5Broker(BrokerBase):
         # ── State Recovery (SDD §9 CRITICAL) ────────────────────────────────
         self._recover_state()
         return True
+
+    def ensure_connected(self, max_retries: int = 3, retry_delay_sec: float = 5.0) -> bool:
+        """
+        Verify MT5 terminal IPC + broker link is healthy; reconnect if dropped.
+        Returns True if connected cleanly, False if all reconnect attempts failed.
+        """
+        if self._mt5 is None:
+            return self.connect()
+
+        if self._connected:
+            try:
+                t_info = self._mt5.terminal_info()
+                a_info = self._mt5.account_info()
+                if t_info is not None and getattr(t_info, "connected", True) and a_info is not None:
+                    return True
+            except Exception as exc:
+                log.warning("MT5 health check failed: %s", exc)
+
+        log.warning("MT5 connection lost or stale; attempting reconnect...")
+        try:
+            self._mt5.shutdown()
+        except Exception:
+            pass
+        self._connected = False
+
+        kwargs = self._mt5_init_kwargs()
+        for attempt in range(1, max_retries + 1):
+            try:
+                if self._mt5.initialize(**kwargs):
+                    self._connected = True
+                    t_info = self._mt5.terminal_info()
+                    log.info("MT5 reconnected on attempt %d/%d", attempt, max_retries)
+                    if t_info and not getattr(t_info, "trade_allowed", True):
+                        log.warning("[ALGO TRADING DISABLED] Algo Trading is OFF in MT5 terminal!")
+                    self._recover_state()
+                    return True
+            except Exception as exc:
+                log.warning("MT5 reconnect attempt %d/%d raised: %s", attempt, max_retries, exc)
+
+            if attempt < max_retries and retry_delay_sec > 0:
+                time.sleep(retry_delay_sec)
+
+        log.error("MT5 reconnect failed after %d attempt(s)", max_retries)
+        return False
 
     def disconnect(self) -> None:
         if self._mt5 and self._connected:
@@ -138,13 +187,14 @@ class MT5Broker(BrokerBase):
         to prevent double-firing after restart.
         """
         positions = self.get_open_positions(symbol)
-        if positions:
+        untracked = [p for p in positions if str(p["ticket"]) not in self._active_orders]
+        if untracked:
             log.warning(
                 "[STATE RECOVERY] Found %d open position(s) — "
                 "new entries will be BLOCKED until all positions are closed.",
-                len(positions),
+                len(untracked),
             )
-            for pos in positions:
+            for pos in untracked:
                 ticket = str(pos["ticket"])
                 self._recovered_tickets.add(ticket)
                 log.warning(
@@ -279,7 +329,7 @@ class MT5Broker(BrokerBase):
             "volume": pos.volume,
             "type": close_type,
             "position": pos.ticket,
-            "price": price,
+            "price": self._round_price(symbol, price),
             "deviation": 20,
             "magic": 20261026,
             "comment": "sweepbot time-exit",
@@ -457,7 +507,10 @@ class MT5Broker(BrokerBase):
                         self._breakeven_active.add(ticket)
                         log.info("[BREAKEVEN] MT5 position %s (%s) SL trailed to %.5f", ticket, sym, new_sl)
                         if notifier and hasattr(notifier, "notify_breakeven"):
-                            notifier.notify_breakeven(sym, ticket, new_sl)
+                            notifier.notify_breakeven(
+                                sym, ticket, new_sl,
+                                trigger_r=getattr(self.cfg, "breakeven_trigger_r", None),
+                            )
                     else:
                         log.warning("[BREAKEVEN] Failed to update SL for %s: %s", ticket, getattr(result, "comment", mt5.last_error()))
 

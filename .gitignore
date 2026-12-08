@@ -20,3 +20,4 @@ venv/
 
 config.json
 .env
+logs/

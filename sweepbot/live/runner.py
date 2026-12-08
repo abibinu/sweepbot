@@ -29,6 +29,7 @@ from sweepbot.data.resample import resample_m1_to_m15
 from sweepbot.data.timeutil import get_session_times, trading_day_label
 from sweepbot.levels import DayLevels, compute_levels
 from sweepbot.live.broker_base import BrokerBase
+from sweepbot.live.notify import TelegramNotifier
 from sweepbot.risk import build_order
 from sweepbot.strategy import StrategyStateMachine
 
@@ -58,6 +59,116 @@ def _next_m15_close(now: pd.Timestamp, cfg=CFG) -> pd.Timestamp:
 def _next_m1_close(now: pd.Timestamp) -> pd.Timestamp:
     """Return the next minute boundary plus a one-second bar-finalization buffer."""
     return now.floor("min") + pd.Timedelta(minutes=1, seconds=1)
+
+
+def _session_bounds_for_date(
+    session_date: dt.date,
+    strategy_mode: str,
+    cfg: Config,
+) -> tuple[pd.Timestamp, pd.Timestamp, pd.Timestamp]:
+    """Return (start_ist, entry_end_ist, time_exit_ist) for a calendar date."""
+    session = get_session_times(session_date)
+    if strategy_mode == "scalping":
+        start_ist = pd.Timestamp(
+            dt.datetime.combine(
+                session_date,
+                dt.time(cfg.scalp_session_start_h, cfg.scalp_session_start_m),
+            ),
+            tz=TZ_IST,
+        )
+        entry_end_ist = session.entry_start_ist if cfg.scalp_end_at_ny_open else session.time_exit_ist
+        return start_ist, entry_end_ist, session.time_exit_ist
+    return session.arm_time_ist, session.entry_last_bar_ist, session.time_exit_ist
+
+
+def _next_trading_session(
+    now_ist: pd.Timestamp,
+    strategy_mode: str,
+    cfg: Config,
+    after_date: Optional[dt.date] = None,
+) -> tuple[dt.date, pd.Timestamp, pd.Timestamp, pd.Timestamp]:
+    """
+    Find the next tradable weekday session (session_date, start_ist, entry_end_ist, time_exit_ist).
+    Skips weekends (Sat/Sun) and rolls forward when today's window has ended.
+    If *after_date* is given, guarantees session_date > after_date.
+    """
+    candidate = now_ist.date()
+    if after_date is not None and candidate <= after_date:
+        candidate = after_date + dt.timedelta(days=1)
+
+    for _ in range(14):
+        while candidate.weekday() >= 5:
+            candidate += dt.timedelta(days=1)
+        start_ist, entry_end_ist, time_exit_ist = _session_bounds_for_date(candidate, strategy_mode, cfg)
+        cutoff = entry_end_ist if strategy_mode == "scalping" else time_exit_ist
+        if now_ist < cutoff:
+            return candidate, start_ist, entry_end_ist, time_exit_ist
+        candidate += dt.timedelta(days=1)
+
+    raise RuntimeError("Could not resolve next trading session within 14 days")
+
+
+def _sleep_until(
+    target_ist: pd.Timestamp,
+    label: str = "next session",
+    poll_cap_sec: float = 30.0,
+) -> None:
+    """Sleep in short interruptible chunks until _now_ist() reaches *target_ist*."""
+    now = _now_ist()
+    if now >= target_ist:
+        return
+
+    wait_sec = (target_ist - now).total_seconds()
+    hours = int(wait_sec // 3600)
+    minutes = int((wait_sec % 3600) // 60)
+    log.info(
+        "[STANDBY] Sleeping %dh %02dm (%.0fs) until %s IST (%s)...",
+        hours, minutes, wait_sec, target_ist.strftime("%Y-%m-%d %H:%M"), label,
+    )
+
+    last_log_hour = hours
+    while _now_ist() < target_ist:
+        rem = (target_ist - _now_ist()).total_seconds()
+        if rem <= 0:
+            break
+        time.sleep(min(poll_cap_sec, max(0.05, rem)))
+        cur_rem = (target_ist - _now_ist()).total_seconds()
+        cur_h = int(cur_rem // 3600)
+        cur_m = int((cur_rem % 3600) // 60)
+        if cur_rem > 60 and cur_h < last_log_hour:
+            last_log_hour = cur_h
+            log.info(
+                "[STANDBY] %dh %02dm remaining until %s IST (%s)...",
+                cur_h, cur_m, target_ist.strftime("%Y-%m-%d %H:%M"), label,
+            )
+
+
+def _make_notifier(cfg: Config) -> TelegramNotifier:
+    return TelegramNotifier(
+        bot_token=getattr(cfg, "telegram_bot_token", None),
+        chat_id=getattr(cfg, "telegram_chat_id", None),
+    )
+
+
+def _ensure_broker_connected(
+    broker: BrokerBase,
+    notifier: Optional[TelegramNotifier] = None,
+    was_disconnected: bool = False,
+) -> bool:
+    """Ensure broker/MT5 link is healthy before starting or resuming a session."""
+    if not hasattr(broker, "ensure_connected"):
+        return True
+    ok = broker.ensure_connected(max_retries=5, retry_delay_sec=10.0)
+    if not ok:
+        if notifier and notifier.is_enabled and not was_disconnected:
+            notifier.notify_connection(
+                "DISCONNECTED",
+                "MT5 connection check failed; retrying in 60s.",
+            )
+        return False
+    if was_disconnected and notifier and notifier.is_enabled:
+        notifier.notify_connection("RECONNECTED", "MT5 terminal link restored.")
+    return True
 
 
 def print_portfolio_dashboard(
@@ -108,85 +219,26 @@ def print_portfolio_dashboard(
     )
 
 
-def run_live(
+def _run_sweep_session(
     broker: BrokerBase,
-    symbols: list[str] | str | None = None,
-    cfg: Config = CFG,
-    dry_run: bool = False,
-    poll_interval_sec: float = 1.0,
-    wait_for_arm: bool = True,
-    max_bars: Optional[int] = None,
-    skip_bar_wait: bool = False,
-) -> None:
-    """
-    Main live/paper trading loop with multi-pair portfolio execution.
-    Blocks until the session ends at 21:30 IST (22:30 winter) or kill switch fires.
-
-    Parameters
-    ----------
-    broker            : Connected BrokerBase instance (MT5Broker or PaperBroker).
-    symbols           : List of symbols or comma-separated string (e.g. "EURUSD,GBPUSD").
-    cfg               : Base Config instance.
-    dry_run           : If True, detect signals but do NOT place orders.
-    poll_interval_sec : Sleep interval in seconds between bar polling/trailing checks.
-    wait_for_arm      : If True, wait until arm time (17:25 IST summer / 18:25 winter).
-    max_bars          : If specified, terminate after processing N M15 bar closes (for tests).
-    """
-    if symbols is None:
-        symbol_list = [cfg.symbol]
-    elif isinstance(symbols, str):
-        symbol_list = [s.strip().upper() for s in symbols.split(",") if s.strip()]
-    else:
-        symbol_list = [s.strip().upper() for s in symbols]
-
-    if cfg.strategy_mode == "scalping":
-        _run_scalping_live(
-            broker,
-            symbol_list,
-            cfg,
-            dry_run,
-            poll_interval_sec,
-            wait_for_arm,
-            max_bars,
-            skip_bar_wait,
-        )
-        return
-
-    log.info("=== SweepBot Multi-Pair Portfolio Runner Starting ===")
-    log.info("Mode: %s | Symbols: %s", "DRY RUN" if dry_run else "LIVE", ", ".join(symbol_list))
-
-    # ── Wait for arm time (5 min before NY open: 17:25 summer / 18:25 winter) ─
+    symbol_list: list[str],
+    cfg: Config,
+    dry_run: bool,
+    poll_interval_sec: float,
+    wait_for_arm: bool,
+    max_bars: Optional[int],
+    skip_bar_wait: bool,
+    notifier: TelegramNotifier,
+) -> tuple[dt.date, str, int, float]:
+    """Execute one NY-open M15 sweep session. Returns (trade_date, reason, trades, end_equity)."""
     now = _now_ist()
     sess = get_session_times(now.date())
     arm_time = sess.arm_time_ist
     time_exit = sess.time_exit_ist
 
     if wait_for_arm and now < arm_time:
-        wait_sec = (arm_time - now).total_seconds()
-        hours = int(wait_sec // 3600)
-        minutes = int((wait_sec % 3600) // 60)
-        log.info(
-            "Waiting %dh %02dm (%.0fs) until %s IST arm time...",
-            hours, minutes, wait_sec, arm_time.strftime("%H:%M"),
-        )
-        last_heartbeat_h = hours
-        while _now_ist() < arm_time:
-            rem = (arm_time - _now_ist()).total_seconds()
-            if rem <= 0:
-                break
-            sleep_chunk = min(30.0, rem)
-            time.sleep(sleep_chunk)
-            cur_rem = (arm_time - _now_ist()).total_seconds()
-            cur_h = int(cur_rem // 3600)
-            cur_m = int((cur_rem % 3600) // 60)
-            if cur_rem > 0 and (cur_h < last_heartbeat_h or cur_m % 30 == 0 and int(cur_rem) % 30 < 30):
-                last_heartbeat_h = cur_h
-                log.info(
-                    "[STANDBY] %dh %02dm remaining until %s IST arm time (connection active)...",
-                    cur_h, cur_m, arm_time.strftime("%H:%M"),
-                )
+        _sleep_until(arm_time, label="sweep arm time")
 
-    # ── Load levels & initialize state machines per symbol ────────────────────
     trade_date = trading_day_label(_now_ist())
     log.info("Loading levels for %s across %d symbols...", trade_date, len(symbol_list))
 
@@ -206,7 +258,6 @@ def run_live(
         cfg_map[sym] = cfg_s
         trades_today[sym] = 0
 
-        # Fetch 2880 M1 bars (~48 hours) to ensure Friday session coverage on Mondays
         m1_hist = broker.get_m1_bars(sym, count=2880)
         if m1_hist.empty:
             log.warning("No historical M1 bars returned for %s — skipping today.", sym)
@@ -225,18 +276,17 @@ def run_live(
 
     active_symbols = list(sm_map.keys())
     if not active_symbols:
-        log.error("No valid symbols to trade today — terminating session.")
-        return
+        log.warning("No valid symbols to trade for %s — session standing by.", trade_date)
+        try:
+            equity = broker.get_account_balance()
+        except Exception:
+            equity = 0.0
+        return trade_date, "no-valid-symbols", 0, equity
 
     start_balance = broker.get_account_balance()
     kill_threshold = start_balance * (1.0 - cfg.daily_loss_kill_pct / 100.0)
     print_portfolio_dashboard(levels_map, cfg_map, start_balance, kill_threshold, trade_date)
 
-    from sweepbot.live.notify import TelegramNotifier
-    notifier = TelegramNotifier(
-        bot_token=getattr(cfg, "telegram_bot_token", None),
-        chat_id=getattr(cfg, "telegram_chat_id", None),
-    )
     if notifier.is_enabled:
         log.info("[TELEGRAM] Notifications enabled for chat_id: %s", notifier.chat_id)
         mode_label = "DRY RUN" if dry_run else ("LIVE" if not hasattr(broker, "_initial_balance") else "PAPER")
@@ -244,25 +294,25 @@ def run_live(
 
     session_tickets: list[str] = []
     bar_idx = 0
+    end_reason = "session-complete"
 
-    # ── Main 15-minute loop with continuous trailing & risk monitoring ────────
     while True:
         if max_bars is not None and bar_idx >= max_bars:
             log.info("Reached maximum bar count (%d) — exiting session loop.", max_bars)
+            end_reason = "max-bars"
             break
 
         now = _now_ist()
 
-        # 1. Hard time exit at 21:30 IST (22:30 winter)
         if now >= time_exit:
             log.warning(
                 "[TIME EXIT] %s IST reached — closing all open positions.",
                 time_exit.strftime("%H:%M"),
             )
-            _close_all_open(broker, session_tickets)
+            _close_all_open(broker, session_tickets, reason="time-exit")
+            end_reason = "time-exit"
             break
 
-        # 2. Portfolio daily loss kill switch
         current_balance = broker.get_account_balance()
         if current_balance <= kill_threshold:
             log.error(
@@ -271,17 +321,16 @@ def run_live(
             )
             if notifier.is_enabled:
                 notifier.notify_kill_switch(current_balance, kill_threshold)
-            _close_all_open(broker, session_tickets)
+            _close_all_open(broker, session_tickets, reason="kill-switch")
+            end_reason = "kill-switch"
             break
 
-        # 3. Dynamic Breakeven and SL/TP checking
         if hasattr(broker, "check_sl_tp"):
             closed = broker.check_sl_tp(notifier=notifier)
             for t in closed:
                 if t in session_tickets:
                     session_tickets.remove(t)
 
-        # 4. Wait for next M15 bar close with continuous trailing poll
         if not skip_bar_wait:
             next_bar_close = _next_m15_close(now, cfg)
             while _now_ist() < next_bar_close:
@@ -300,15 +349,19 @@ def run_live(
                 sleep_chunk = min(poll_interval_sec, max(0.05, remaining_sec))
                 time.sleep(sleep_chunk)
 
-            # Re-check kill conditions after waking
             now_post_wake = _now_ist()
             if now_post_wake >= time_exit:
                 log.warning("[TIME EXIT] Time exit reached after bar wait — closing positions.")
-                _close_all_open(broker, session_tickets)
+                _close_all_open(broker, session_tickets, reason="time-exit")
+                end_reason = "time-exit"
                 break
-            if broker.get_account_balance() <= kill_threshold:
+            cur_balance = broker.get_account_balance()
+            if cur_balance <= kill_threshold:
                 log.error("[KILL SWITCH] Kill threshold breached — closing positions.")
-                _close_all_open(broker, session_tickets)
+                if notifier.is_enabled:
+                    notifier.notify_kill_switch(cur_balance, kill_threshold)
+                _close_all_open(broker, session_tickets, reason="kill-switch")
+                end_reason = "kill-switch"
                 break
 
         log.info(
@@ -316,12 +369,10 @@ def run_live(
             bar_idx, _now_ist().strftime("%H:%M:%S"),
         )
 
-        # 5. Process signals across all active symbols
         for sym in active_symbols:
             cfg_s = cfg_map[sym]
             sm = sm_map[sym]
 
-            # Portfolio risk check: max concurrent open positions
             open_positions = broker.get_open_positions()
             if len(open_positions) >= cfg.max_open_positions:
                 log.info(
@@ -330,23 +381,19 @@ def run_live(
                 )
                 break
 
-            # Per-symbol trade limits
             if trades_today[sym] >= cfg_s.max_trades_per_day:
                 log.info("Max trades/day (%d) reached for %s — skipping", cfg_s.max_trades_per_day, sym)
                 continue
 
-            # Symbol concurrency: only 1 open position per symbol
             sym_positions = broker.get_open_positions(symbol=sym)
             if sym_positions:
                 log.debug("Symbol %s already has an open position (%s) — skipping", sym, sym_positions[0]["ticket"])
                 continue
 
-            # State recovery safety check
             if hasattr(broker, "has_recovered_positions_for") and broker.has_recovered_positions_for(sym):
                 log.warning("[SAFETY] Blocking entry on %s — recovered position still open", sym)
                 continue
 
-            # Fetch recent M1 bars to construct the closed M15 bar
             m1_recent = broker.get_m1_bars(sym, count=200)
             if m1_recent.empty:
                 log.warning("No recent M1 bars for %s — skipping bar %d", sym, bar_idx)
@@ -374,7 +421,7 @@ def run_live(
                 try:
                     bid = broker.get_current_bid(sym)
                 except Exception as e:
-                    log.error("Failed to get bid for %s: %e", sym, e)
+                    log.error("Failed to get bid for %s: %s", sym, e)
                     continue
 
                 balance = broker.get_account_balance()
@@ -398,16 +445,154 @@ def run_live(
 
         bar_idx += 1
 
-    log.info("=== Live Session Finished ===")
-    log.info("Total orders placed this session: %d", len(session_tickets))
+    total_trades = sum(trades_today.values())
+    log.info("=== Sweep Session Finished (%s) ===", end_reason)
+    log.info("Total orders placed this session: %d", total_trades)
     for sym in active_symbols:
-        log.info("  • %s trades: %d", sym, trades_today.get(sym, 0))
+        log.info("  - %s trades: %d", sym, trades_today.get(sym, 0))
+
+    try:
+        end_equity = broker.get_account_balance()
+    except Exception:
+        end_equity = start_balance
+
+    return trade_date, end_reason, total_trades, end_equity
 
 
-def _close_all_open(broker: BrokerBase, session_tickets: list[str]) -> None:
+def _run_continuous_loop(
+    broker: BrokerBase,
+    symbol_list: list[str],
+    cfg: Config,
+    dry_run: bool,
+    poll_interval_sec: float,
+    wait_for_arm: bool,
+    skip_bar_wait: bool,
+    strategy_mode: str,
+    session_fn,
+    notifier: TelegramNotifier,
+) -> None:
+    """Shared 24/7 daemon loop across weekday sessions for sweep and scalping."""
+    after_date: Optional[dt.date] = None
+    session_idx = 0
+    was_disconnected = False
+
+    while True:
+        session_idx += 1
+        now = _now_ist()
+        should_wait = wait_for_arm or (session_idx > 1)
+
+        if should_wait:
+            sess_date, start_time, _, _ = _next_trading_session(
+                now, strategy_mode, cfg, after_date=after_date
+            )
+            if now < start_time:
+                if session_idx == 1 and (start_time - now).total_seconds() > 300 and notifier.is_enabled:
+                    notifier.notify_connection(
+                        "STANDBY",
+                        (
+                            f"Daemon active. Waiting until {start_time.strftime('%Y-%m-%d %H:%M')} IST "
+                            f"for {strategy_mode.upper()} session ({sess_date})."
+                        ),
+                    )
+                _sleep_until(start_time, label=f"{strategy_mode} session {sess_date}")
+
+        if not _ensure_broker_connected(broker, notifier, was_disconnected=was_disconnected):
+            was_disconnected = True
+            time.sleep(60.0)
+            continue
+        was_disconnected = False
+
+        try:
+            trade_date, end_reason, trades_count, end_equity = session_fn(
+                broker, symbol_list, cfg, dry_run, poll_interval_sec,
+                should_wait, None, skip_bar_wait, notifier,
+            )
+            after_date = trade_date
+            _, next_start, _, _ = _next_trading_session(_now_ist(), strategy_mode, cfg, after_date=after_date)
+            if notifier.is_enabled:
+                notifier.notify_session_end(
+                    date_str=str(trade_date),
+                    strategy=strategy_mode,
+                    trades_taken=trades_count,
+                    equity=end_equity,
+                    reason=end_reason,
+                    next_session_str=f"{next_start.strftime('%Y-%m-%d %H:%M')} IST",
+                )
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except Exception as exc:
+            log.exception("Unhandled error during %s session: %s", strategy_mode.upper(), exc)
+            if notifier.is_enabled:
+                notifier.notify_error(f"{strategy_mode.title()} Session Loop", str(exc))
+            was_disconnected = not _ensure_broker_connected(broker, notifier, was_disconnected=True)
+            time.sleep(60.0)
+
+
+def run_live(
+    broker: BrokerBase,
+    symbols: list[str] | str | None = None,
+    cfg: Config = CFG,
+    dry_run: bool = False,
+    poll_interval_sec: float = 1.0,
+    wait_for_arm: bool = True,
+    max_bars: Optional[int] = None,
+    skip_bar_wait: bool = False,
+    continuous: bool = True,
+) -> None:
+    """
+    Main live/paper trading loop with multi-pair portfolio execution.
+    When *continuous* is True and *max_bars* is None, sleeps until the next
+    trading day's session after window cutoff or kill switch instead of exiting.
+    """
+    if symbols is None:
+        symbol_list = [cfg.symbol]
+    elif isinstance(symbols, str):
+        symbol_list = [s.strip().upper() for s in symbols.split(",") if s.strip()]
+    else:
+        symbol_list = [s.strip().upper() for s in symbols]
+
+    if cfg.strategy_mode == "scalping":
+        _run_scalping_live(
+            broker,
+            symbol_list,
+            cfg,
+            dry_run,
+            poll_interval_sec,
+            wait_for_arm,
+            max_bars,
+            skip_bar_wait,
+            continuous=continuous,
+        )
+        return
+
+    log.info("=== SweepBot Multi-Pair Portfolio Runner Starting ===")
+    log.info(
+        "Mode: %s | Symbols: %s | Continuous: %s",
+        "DRY RUN" if dry_run else "LIVE", ", ".join(symbol_list), continuous and max_bars is None,
+    )
+
+    notifier = _make_notifier(cfg)
+    if not (continuous and max_bars is None):
+        _run_sweep_session(
+            broker, symbol_list, cfg, dry_run, poll_interval_sec,
+            wait_for_arm, max_bars, skip_bar_wait, notifier,
+        )
+        return
+
+    _run_continuous_loop(
+        broker, symbol_list, cfg, dry_run, poll_interval_sec,
+        wait_for_arm, skip_bar_wait, "sweep", _run_sweep_session, notifier,
+    )
+
+
+def _close_all_open(
+    broker: BrokerBase,
+    session_tickets: list[str],
+    reason: str = "time-exit",
+) -> None:
     """Close all open positions safely across all symbols."""
     if hasattr(broker, "close_all_positions"):
-        broker.close_all_positions(reason="kill-switch")
+        broker.close_all_positions(reason=reason)
     else:
         for ticket in list(session_tickets):
             broker.close_position(ticket)
@@ -415,7 +600,7 @@ def _close_all_open(broker: BrokerBase, session_tickets: list[str]) -> None:
             broker.close_position(pos["ticket"])
 
 
-def _run_scalping_live(
+def _run_scalp_session(
     broker: BrokerBase,
     symbols: list[str],
     cfg: Config,
@@ -424,32 +609,35 @@ def _run_scalping_live(
     wait_for_arm: bool,
     max_bars: Optional[int],
     skip_bar_wait: bool,
-) -> None:
-    """Run the selectable M1 scalper against the same paper/live broker API."""
+    notifier: TelegramNotifier,
+) -> tuple[dt.date, str, int, float]:
+    """Execute one M5 sweep-reject scalping session. Returns (trade_date, reason, trades, end_equity)."""
     from dataclasses import replace
 
     from sweepbot.risk import build_order
     from sweepbot.strategy_scalp import latest_scalp_signal, scalping_execution_config
 
     now = _now_ist()
-    trade_date = trading_day_label(now)
-    if trade_date.weekday() >= 5:
+    trade_date = now.date()
+    if trade_date.weekday() >= 5 and max_bars is None:
         log.info("Forex market is closed for the weekend; no scalping session started.")
-        return
-    session = get_session_times(trade_date)
-    scalp_start = now.normalize() + pd.Timedelta(
-        hours=cfg.scalp_session_start_h, minutes=cfg.scalp_session_start_m
-    )
-    entry_end = session.entry_start_ist if cfg.scalp_end_at_ny_open else session.time_exit_ist
-    time_exit = session.time_exit_ist
+        try:
+            equity = broker.get_account_balance()
+        except Exception:
+            equity = 0.0
+        return trade_date, "weekend-closed", 0, equity
+
+    scalp_start, entry_end, time_exit = _session_bounds_for_date(trade_date, "scalping", cfg)
 
     if wait_for_arm and now < scalp_start:
-        log.info("Waiting until M5 scalping session opens at %s IST.", scalp_start.strftime("%H:%M"))
-        while _now_ist() < scalp_start:
-            time.sleep(min(5.0, max(0.1, (scalp_start - _now_ist()).total_seconds())))
-    if _now_ist() >= time_exit:
+        _sleep_until(scalp_start, label="scalping session open")
+    if max_bars is None and _now_ist() >= time_exit:
         log.info("Scalping session has ended for today.")
-        return
+        try:
+            equity = broker.get_account_balance()
+        except Exception:
+            equity = 0.0
+        return trade_date, "time-exit", 0, equity
 
     cfg_map = {
         sym: replace(
@@ -481,11 +669,6 @@ def _run_scalping_live(
     trades_today = {sym: 0 for sym in symbols}
     last_seen: dict[str, pd.Timestamp] = {}
     session_tickets: set[str] = set()
-    from sweepbot.live.notify import TelegramNotifier
-    notifier = TelegramNotifier(
-        bot_token=getattr(cfg, "telegram_bot_token", None),
-        chat_id=getattr(cfg, "telegram_chat_id", None),
-    )
 
     log.info(
         "M%d sweep-reject scalping started | symbols=%s | risk=%.2f%% | target=%.2fR | max hold=%d min | entries until %s IST",
@@ -504,12 +687,15 @@ def _run_scalping_live(
             kill_threshold=kill_threshold,
             mode=f"{'DRY RUN' if dry_run else 'LIVE'} SCALPING",
         )
+
     bar_count = 0
+    end_reason = "session-complete"
     while max_bars is None or bar_count < max_bars:
         now = _now_ist()
-        if now >= time_exit:
+        if now >= time_exit and max_bars is None:
             log.info("Scalping session exit reached; closing positions.")
             _close_scalp_positions(broker, session_tickets)
+            end_reason = "time-exit"
             break
         cur_balance = broker.get_account_balance()
         if cur_balance <= kill_threshold:
@@ -517,6 +703,7 @@ def _run_scalping_live(
             if notifier.is_enabled:
                 notifier.notify_kill_switch(cur_balance, kill_threshold)
             _close_scalp_positions(broker, session_tickets)
+            end_reason = "kill-switch"
             break
 
         if hasattr(broker, "check_sl_tp"):
@@ -538,8 +725,9 @@ def _run_scalping_live(
                 broker.close_position(position["ticket"])
                 session_tickets.discard(position["ticket"])
 
-        if now >= entry_end and not session_tickets:
+        if now >= entry_end and not session_tickets and max_bars is None:
             log.info("Scalping entry window ended (%s IST) with no open positions; session finished.", entry_end.strftime("%H:%M"))
+            end_reason = "entry-window-ended"
             break
 
         if not skip_bar_wait:
@@ -548,10 +736,11 @@ def _run_scalping_live(
                 time.sleep(min(poll_interval_sec, max(0.05, (next_close - _now_ist()).total_seconds())))
 
         now = _now_ist()
-        if now >= time_exit:
+        if now >= time_exit and max_bars is None:
             _close_scalp_positions(broker, session_tickets)
+            end_reason = "time-exit"
             break
-        if now >= entry_end:
+        if now >= entry_end and max_bars is None:
             bar_count += 1
             continue
 
@@ -625,6 +814,42 @@ def _run_scalping_live(
                     notifier.notify_order(order, ticket)
 
         bar_count += 1
+    else:
+        end_reason = "max-bars"
+
+    total_trades = sum(trades_today.values())
+    try:
+        end_equity = broker.get_account_balance()
+    except Exception:
+        end_equity = start_balance
+
+    return trade_date, end_reason, total_trades, end_equity
+
+
+def _run_scalping_live(
+    broker: BrokerBase,
+    symbols: list[str],
+    cfg: Config,
+    dry_run: bool,
+    poll_interval_sec: float,
+    wait_for_arm: bool,
+    max_bars: Optional[int],
+    skip_bar_wait: bool,
+    continuous: bool = True,
+) -> None:
+    """Run the selectable scalper continuously across trading sessions or once."""
+    notifier = _make_notifier(cfg)
+    if not (continuous and max_bars is None):
+        _run_scalp_session(
+            broker, symbols, cfg, dry_run, poll_interval_sec,
+            wait_for_arm, max_bars, skip_bar_wait, notifier,
+        )
+        return
+
+    _run_continuous_loop(
+        broker, symbols, cfg, dry_run, poll_interval_sec,
+        wait_for_arm, skip_bar_wait, "scalping", _run_scalp_session, notifier,
+    )
 
 
 def _close_scalp_positions(broker: BrokerBase, tickets: set[str]) -> None:

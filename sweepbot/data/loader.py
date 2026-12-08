@@ -42,6 +42,8 @@ def _get_mt5():
 def _ensure_mt5_connected(cfg=CFG) -> None:
     mt5 = _get_mt5()
     kwargs = {}
+    if getattr(cfg, "mt5_path", None):
+        kwargs["path"] = cfg.mt5_path
     if cfg.mt5_login is not None:
         kwargs["login"] = cfg.mt5_login
     if cfg.mt5_password is not None:

@@ -1,6 +1,6 @@
-# SweepBot: EURUSD Sweep-and-Reject Bot and Backtesting Platform
+# SweepBot: Multi-Pair Forex Sweep & Scalping Bot
 
-SweepBot is an automated trading and backtesting system built for the EURUSD New York open sweep-and-reject strategy. It provides a single, unified codebase that executes historical backtests on M1 tick-derived data with zero look-ahead bias and runs the exact same strategy state machine in paper and live MetaTrader 5 (MT5) execution environments.
+SweepBot is an automated forex trading and backtesting system supporting both the **M15 New York Open Sweep-and-Reject** strategy and the **M5 London Sweep-Reject Scalping** strategy across multi-pair portfolios (`EURUSD`, `GBPUSD`, `USDJPY`, `AUDUSD`, `USDCAD`). It executes historical backtests on M1 tick-derived data with zero look-ahead bias and runs the exact same strategy state machines in continuous 24/7 paper and live MetaTrader 5 (MT5) execution environments.
 
 ## Architecture and Design
 
@@ -8,25 +8,28 @@ The codebase separates strategy logic, execution simulation, and broker connecti
 
 ```
 sweepbot/
-├── config.py              # Central parameter definitions and system constants
+├── config.py              # Symbol profiles, risk/compounding params, env/config.json loader
 ├── data/
 │   ├── loader.py          # MT5 M1 downloader, parquet cacher, and CSV parser
 │   ├── timeutil.py        # IST, UTC, and America/New_York DST-aware conversions
-│   └── resample.py        # Left-labelled, left-closed M1 to M15 bar resampling
+│   └── resample.py        # Left-labelled, left-closed M1 to M5/M15 bar resampling
 ├── levels.py              # PDH/PDL, Asia, and London session level calculations
-├── strategy.py            # Pure state machine for sweep-and-reject signal detection
-├── risk.py                # Position sizing, stop/target distance, and commission in R
+├── strategy.py            # Pure state machine for M15 NY sweep-and-reject signals
+├── strategy_scalp.py      # M5 London rolling 3h sweep-reject scalping signal detector
+├── risk.py                # Dynamic compounding position sizing, stop/target, commissions
 ├── engine/
-│   ├── backtest.py        # Multi-day historical backtest orchestrator
+│   ├── backtest.py        # Multi-day M15 historical backtest orchestrator
+│   ├── scalping.py        # M5 London scalping backtest orchestrator
 │   ├── fills.py           # M1 fill simulator incorporating spread and worst-case fills
 │   ├── metrics.py         # Performance analytics, bootstrap 95% CI, and drag metrics
 │   └── reports.py         # Terminal tables and CSV trade log exports
 ├── live/
 │   ├── broker_base.py     # Abstract broker interface
-│   ├── paper.py           # In-memory paper broker with live tick tracking
-│   ├── mt5.py             # MetaTrader 5 adapter with crash recovery
-│   └── runner.py          # Session event loop and daily loss kill switch
-└── cli.py                 # Click command-line interface
+│   ├── paper.py           # In-memory paper broker with live MT5 tick tracking
+│   ├── mt5.py             # MetaTrader 5 adapter with state recovery & auto-reconnect
+│   ├── notify.py          # Telegram lifecycle, trade, kill-switch & termination alerts
+│   └── runner.py          # Continuous 24/7 multi-session runner & daily kill switch
+└── cli.py                 # Click CLI with rotating IST file logging and signal traps
 tests/                     # Unit and integration test suite
 ```
 
@@ -190,6 +193,37 @@ Run in dry-run mode (scans and logs signals without placing orders):
 ```bash
 sweepbot live --mode live --symbol EURUSD --dry-run
 ```
+
+By default, `sweepbot live` runs in **continuous 24/7 mode**: after each trading session window closes (or if the daily loss kill switch fires), it logs a summary, sends a Telegram standby notification with the next weekday open timestamp, and sleeps until the next valid session instead of exiting. Pass `--once` to exit after a single session.
+
+### Cloud Windows VM Deployment (Azure for Students / 24-7 VPS)
+
+SweepBot supports unattended multi-day operation on an Azure Windows VM:
+
+1. **Timezone safety**: All trading windows, rollover checks, and file logs (`logs/sweepbot.log`) explicitly operate in IST (`Asia/Kolkata`) and NY time (`America/New_York`), independent of the Azure VM's Windows OS timezone (typically UTC).
+2. **MT5 Auto-Reconnect & Credentials**: Configure MT5 credentials and Telegram tokens in `.gitignore`'d `config.json` (or via environment variables `MT5_LOGIN`, `MT5_PASSWORD`, `MT5_SERVER`, `MT5_PATH`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`):
+   ```json
+   {
+     "mt5_login": 12345678,
+     "mt5_password": "your-password",
+     "mt5_server": "VantageInternational-Demo",
+     "mt5_path": "C:\\Program Files\\Vantage Markets MT5 Terminal\\terminal64.exe",
+     "telegram_bot_token": "your-bot-token",
+     "telegram_chat_id": "your-chat-id"
+   }
+   ```
+3. **Important MT5 GUI / RDP note on Azure Windows VMs**:
+   - MetaTrader 5 requires an interactive Windows desktop session for Python's `MetaTrader5` IPC bridge. Keep your user signed in and disconnect RDP without signing out (closing the RDP window leaves the desktop session alive; locking the session or choosing *Sign out* stops GUI IPC).
+   - Enable **Algo Trading** (`Ctrl+E`) inside MT5 before launching SweepBot, and save your account login in MT5.
+4. **Launch continuous 24/7 execution**:
+   ```powershell
+   python -m sweepbot.cli live --mode live --strategy scalping --symbol EURUSD,GBPUSD,USDJPY
+   ```
+   Or with single-session exit for manual runs/Task Scheduler:
+   ```powershell
+   python -m sweepbot.cli live --mode live --strategy scalping --symbol EURUSD,GBPUSD,USDJPY --once
+   ```
+5. **Telegram lifecycle alerts**: In addition to entry, breakeven, close, and kill-switch alerts, SweepBot notifies Telegram on session standby (with next session wake time), MT5 connection drops/recoveries, recoverable loop errors, and process termination (`Ctrl+C`, `SIGTERM`, MT5 connection failure, or fatal errors).
 
 ## Running the Test Suite
 
