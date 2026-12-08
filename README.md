@@ -196,12 +196,18 @@ sweepbot live --mode live --symbol EURUSD --dry-run
 
 By default, `sweepbot live` runs in **continuous 24/7 mode**: after each trading session window closes (or if the daily loss kill switch fires), it logs a summary, sends a Telegram standby notification with the next weekday open timestamp, and sleeps until the next valid session instead of exiting. Pass `--once` to exit after a single session.
 
-### Cloud Windows VM Deployment (Azure for Students / 24-7 VPS)
+### Cloud Windows VM Deployment (AWS Free Plan / Free Tier & 24-7 VPS)
 
-SweepBot supports unattended multi-day operation on an Azure Windows VM:
+SweepBot supports unattended multi-day operation on an **AWS EC2 Windows** instance (as well as any cloud Windows VPS):
 
-1. **Timezone safety**: All trading windows, rollover checks, and file logs (`logs/sweepbot.log`) explicitly operate in IST (`Asia/Kolkata`) and NY time (`America/New_York`), independent of the Azure VM's Windows OS timezone (typically UTC).
-2. **MT5 Auto-Reconnect & Credentials**: Configure MT5 credentials and Telegram tokens in `.gitignore`'d `config.json` (or via environment variables `MT5_LOGIN`, `MT5_PASSWORD`, `MT5_SERVER`, `MT5_PATH`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`):
+1. **AWS EC2 Instance & Memory Guidance**:
+   - **OS**: Launch a **Windows Server Base** AMI (required because the official `MetaTrader5` Python package communicates with Windows `terminal64.exe` over Windows IPC). A `30 GB` `gp3` EBS volume fits Free Tier storage limits.
+   - **Instance Size**:
+     - If using **AWS Free Plan credits**: `t3.small` (`2 GB` RAM, `2 vCPU`) is recommended so Windows Server + MT5 + Python run with headroom.
+     - If using `t2.micro` / `t3.micro` (`1 GB` RAM): configure a `2–4 GB` Windows pagefile (`SystemPropertiesPerformance` / virtual memory), keep only 1 terminal open, close unneeded MT5 charts, and cap MT5 `Tools -> Options -> Charts -> Max bars in chart` to `5000` (and `Max bars in history` to `10000`) to avoid OOM crashes.
+   - **Security Group**: Allow inbound RDP (`TCP 3389`) from **My IP** only; SweepBot requires zero open inbound ports.
+2. **Timezone safety**: All trading windows, rollover checks, and file logs (`logs/sweepbot.log`) explicitly operate in IST (`Asia/Kolkata`) and NY time (`America/New_York`), independent of the EC2 Windows OS timezone (UTC by default).
+3. **MT5 Auto-Reconnect & Credentials**: Configure MT5 credentials and Telegram tokens in `.gitignore`'d `config.json` (or via environment variables `MT5_LOGIN`, `MT5_PASSWORD`, `MT5_SERVER`, `MT5_PATH`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`):
    ```json
    {
      "mt5_login": 12345678,
@@ -212,10 +218,10 @@ SweepBot supports unattended multi-day operation on an Azure Windows VM:
      "telegram_chat_id": "your-chat-id"
    }
    ```
-3. **Important MT5 GUI / RDP note on Azure Windows VMs**:
-   - MetaTrader 5 requires an interactive Windows desktop session for Python's `MetaTrader5` IPC bridge. Keep your user signed in and disconnect RDP without signing out (closing the RDP window leaves the desktop session alive; locking the session or choosing *Sign out* stops GUI IPC).
+4. **Important MT5 GUI / RDP note on AWS EC2 Windows**:
+   - MetaTrader 5 requires an interactive Windows desktop session for Python's `MetaTrader5` IPC bridge. Keep your user signed in and **disconnect RDP without signing out** (closing the RDP window leaves the desktop session alive; locking the session or choosing *Sign out* stops GUI IPC).
    - Enable **Algo Trading** (`Ctrl+E`) inside MT5 before launching SweepBot, and save your account login in MT5.
-4. **Launch continuous 24/7 execution**:
+5. **Launch continuous 24/7 execution**:
    ```powershell
    python -m sweepbot.cli live --mode live --strategy scalping --symbol EURUSD,GBPUSD,USDJPY
    ```
@@ -223,7 +229,7 @@ SweepBot supports unattended multi-day operation on an Azure Windows VM:
    ```powershell
    python -m sweepbot.cli live --mode live --strategy scalping --symbol EURUSD,GBPUSD,USDJPY --once
    ```
-5. **Telegram lifecycle alerts**: In addition to entry, breakeven, close, and kill-switch alerts, SweepBot notifies Telegram on session standby (with next session wake time), MT5 connection drops/recoveries, recoverable loop errors, and process termination (`Ctrl+C`, `SIGTERM`, MT5 connection failure, or fatal errors).
+6. **Telegram lifecycle alerts**: In addition to entry, breakeven, close, and kill-switch alerts, SweepBot notifies Telegram on session standby (with next session wake time), MT5 connection drops/recoveries, recoverable loop errors, and process termination (`Ctrl+C`, `SIGTERM`, MT5 connection failure, or fatal errors).
 
 ## Running the Test Suite
 

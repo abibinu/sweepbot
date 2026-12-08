@@ -16,6 +16,7 @@ SDD §9 Runner loop:
 from __future__ import annotations
 
 import datetime as dt
+import gc
 import logging
 import time
 from typing import Optional
@@ -518,6 +519,7 @@ def _run_continuous_loop(
                     reason=end_reason,
                     next_session_str=f"{next_start.strftime('%Y-%m-%d %H:%M')} IST",
                 )
+            gc.collect()
         except (KeyboardInterrupt, SystemExit):
             raise
         except Exception as exc:
