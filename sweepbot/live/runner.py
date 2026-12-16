@@ -690,6 +690,19 @@ def _run_scalp_session(
             mode=f"{'DRY RUN' if dry_run else 'LIVE'} SCALPING",
         )
 
+    # Pre-warm MT5 symbol M1 caches before the first M5 boundary
+    if max_bars is None:
+        for sym in symbols:
+            try:
+                warm = broker.get_m1_bars(sym, count=250)
+                if not warm.empty:
+                    log.info(
+                        "[PRE-WARM] %s M1 cache synced up to %s IST",
+                        sym, warm.index[-1].tz_convert(TZ_IST).strftime("%Y-%m-%d %H:%M"),
+                    )
+            except Exception as exc:
+                log.warning("[PRE-WARM] %s failed: %s", sym, exc)
+
     bar_count = 0
     end_reason = "session-complete"
     last_heartbeat_hour = -1

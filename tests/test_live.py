@@ -793,3 +793,35 @@ class TestContinuousDaemonAndMT5Resilience:
 
         mock_mt5.symbol_info.return_value = MagicMock(trade_mode=4, visible=True, filling_mode=2)
         assert broker._resolve_filling_mode("EURUSD") == 1  # IOC when bit 2 is set
+
+    def test_mt5_get_m1_bars_retries_when_bars_lag_live_tick(self, monkeypatch):
+        import numpy as np
+
+        monkeypatch.setattr("sweepbot.live.mt5.time.sleep", lambda _s: None)
+        mock_mt5 = MagicMock()
+        mock_mt5.SYMBOL_TRADE_MODE_FULL = 4
+        mock_mt5.TIMEFRAME_M1 = 1
+
+        tick_epoch = int(pd.Timestamp("2026-12-16 06:34:30", tz="UTC").timestamp())
+        stale_epoch = int(pd.Timestamp("2026-12-15 15:25:00", tz="UTC").timestamp())
+        fresh_epoch = int(pd.Timestamp("2026-12-16 06:34:00", tz="UTC").timestamp())
+
+        dtype = [
+            ("time", "i8"), ("open", "f8"), ("high", "f8"),
+            ("low", "f8"), ("close", "f8"), ("tick_volume", "i8"),
+        ]
+        stale_rates = np.array([(stale_epoch, 1.25, 1.26, 1.24, 1.25, 10)], dtype=dtype)
+        fresh_rates = np.array([(fresh_epoch, 1.25, 1.26, 1.24, 1.25, 10)], dtype=dtype)
+
+        mock_mt5.symbol_info.return_value = MagicMock(trade_mode=4, visible=True)
+        mock_mt5.symbol_info_tick.return_value = MagicMock(time=tick_epoch)
+        mock_mt5.copy_rates_from_pos.side_effect = [stale_rates, fresh_rates]
+        mock_mt5.copy_rates_range.return_value = []
+
+        broker = MT5Broker(cfg=CFG)
+        broker._mt5 = mock_mt5
+        broker._connected = True
+
+        bars = broker.get_m1_bars("GBPUSD", 250)
+        assert mock_mt5.copy_rates_from_pos.call_count == 2
+        assert bars.index[0] == pd.Timestamp("2026-12-16 04:34:00", tz="UTC")

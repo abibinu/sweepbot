@@ -133,14 +133,12 @@ class MT5Broker(BrokerBase):
             if now_utc.weekday() >= 5:
                 return
             actual_sym = self.resolve_symbol(self.cfg.symbol)
+            self._mt5.symbol_select(actual_sym, True)
             tick = self._mt5.symbol_info_tick(actual_sym)
             tick_epoch = getattr(tick, "time", None)
             if not isinstance(tick_epoch, (int, float)) or tick_epoch <= 0:
                 return
-            diff_sec = float(tick_epoch) - now_utc.timestamp()
-            if abs(diff_sec) > 14 * 3600:
-                return
-            detected_offset_h = round(diff_sec / 1800) / 2.0
+
             if server_tz.upper() == "UTC":
                 expected_offset_h = 0.0
             else:
@@ -148,6 +146,21 @@ class MT5Broker(BrokerBase):
                 expected_offset_h = round(
                     now_utc.astimezone(ZoneInfo(server_tz)).utcoffset().total_seconds() / 1800
                 ) / 2.0
+
+            diff_sec = float(tick_epoch) - now_utc.timestamp()
+            if abs(diff_sec) <= 14 * 3600:
+                detected_offset_h = round(diff_sec / 1800) / 2.0
+                if abs(detected_offset_h - expected_offset_h) >= 0.5:
+                    # Wait briefly after symbol_select in case Market Watch held a cold tick
+                    time.sleep(0.8)
+                    tick = self._mt5.symbol_info_tick(actual_sym)
+                    tick_epoch = getattr(tick, "time", None)
+                    if isinstance(tick_epoch, (int, float)) and tick_epoch > 0:
+                        diff_sec = float(tick_epoch) - now_utc.timestamp()
+
+            if abs(diff_sec) > 14 * 3600:
+                return
+            detected_offset_h = round(diff_sec / 1800) / 2.0
             if abs(detected_offset_h - expected_offset_h) >= 0.5:
                 log.warning(
                     "[CLOCK MISMATCH] MT5 tick offset is UTC%+.1fh, but mt5_server_tz=%s is UTC%+.1fh! "
@@ -452,9 +465,43 @@ class MT5Broker(BrokerBase):
         mt5.symbol_select(symbol, True)
 
         rates = mt5.copy_rates_from_pos(symbol, mt5.TIMEFRAME_M1, 0, count)
-        retries = 3
-        while (rates is None or len(rates) == 0) and retries > 0:
-            time.sleep(0.3)
+        retries = 10
+        while retries > 0:
+            tick_time = None
+            try:
+                tick = mt5.symbol_info_tick(symbol)
+                raw_t = getattr(tick, "time", None)
+                if isinstance(raw_t, (int, float)) and raw_t > 0:
+                    tick_time = float(raw_t)
+            except Exception:
+                tick_time = None
+
+            has_rates = rates is not None and len(rates) > 0
+            is_stale = (
+                has_rates
+                and tick_time is not None
+                and (tick_time - float(rates[-1]["time"])) > 180
+            )
+            if has_rates and not is_stale:
+                break
+
+            if is_stale and tick_time is not None:
+                try:
+                    # Trigger MT5 History Manager to fetch missing recent M1 bars
+                    ranged = mt5.copy_rates_range(
+                        symbol,
+                        mt5.TIMEFRAME_M1,
+                        int(tick_time) - count * 60,
+                        int(tick_time) + 60,
+                    )
+                    if ranged is not None and len(ranged) > 0 and float(ranged[-1]["time"]) > float(rates[-1]["time"]):
+                        rates = ranged
+                        if (tick_time - float(rates[-1]["time"])) <= 180:
+                            break
+                except Exception:
+                    pass
+
+            time.sleep(0.5)
             rates = mt5.copy_rates_from_pos(symbol, mt5.TIMEFRAME_M1, 0, count)
             retries -= 1
 
