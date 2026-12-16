@@ -66,15 +66,17 @@ All strategy times are defined in Indian Standard Time (IST) anchored to 08:00 N
   - Rejection Confirmation: For LONG setups, the rejection candle must close bullish (`close > open`); for SHORT setups, it must close bearish (`close < open`). Eliminates opposite-color fakeouts.
   - Early-Only Entry Filter: Restricts trade entries strictly before US cash equity market open (< 19:00 IST Summer / < 20:00 IST Winter / 09:30 NY), cutting out low-expectancy late entries.
   - Symbol-Specific Calibrated Profiles (`SYMBOL_PROFILES`):
-    - EURUSD: Minimum stop distance 5.0 pips, minimum sweep 2.0 pips, excluded levels `("LonL",)` to avoid handover continuation traps.
-    - GBPUSD: Calibrated for higher cable volatility. Minimum stop distance raised to 8.0 pips (eliminating intra-bar noise stop-outs), minimum sweep 2.5 pips, excluded levels `("LonL", "LonH")` (both London extremes act as strong trend continuation points on cable rather than rejections).
-    - USDJPY: Minimum stop distance 5.0 pips, maximum stop 25.0 pips, excluded levels `("LonL",)`.
+    - EURUSD: Minimum stop distance 5.0 pips, maximum stop 20.0 pips, minimum sweep 2.0 pips, excluded levels `("LonL",)` to avoid handover continuation traps.
+    - GBPUSD: Calibrated for higher cable volatility. Minimum stop distance raised to 8.0 pips (eliminating intra-bar noise stop-outs), maximum stop 20.0 pips, minimum sweep 2.5 pips, excluded levels `("LonL", "LonH")` (both London extremes act as strong trend continuation points on cable rather than rejections).
+    - USDJPY: Minimum stop distance 5.0 pips, maximum stop 20.0 pips, minimum sweep 2.0 pips, excluded levels `("LonL", "LonH")`.
+    - AUDUSD: Minimum stop distance 6.0 pips, maximum stop 15.0 pips, minimum sweep 1.5 pips, excluded levels `()`.
+    - USDCAD: Minimum stop distance 7.0 pips, maximum stop 20.0 pips, minimum sweep 2.0 pips, excluded levels `()`.
 
 ## Key Technical Highlights
 
 - Dynamic DST Shifting: Operational windows automatically adjust for US daylight saving transitions without requiring configuration changes.
 - M1 Fill Simulation: Accurately simulates intra-candle execution. If both stop loss and take profit are touched within the same minute, the stop is assumed filled (worst-case fill model).
-- MT5 State Recovery: Upon initialization or reconnection, the adapter queries MT5 for active EURUSD positions and reconstructs state to block duplicate entries after machine restarts or network interruptions.
+- MT5 State Recovery & Broker Adaptability: Upon initialization or reconnection, the adapter queries MT5 across all active symbols and reconstructs state to block duplicate entries after machine restarts or network interruptions, converts broker server timestamps (`mt5_server_tz`) to true UTC/IST, and detects supported order filling modes (`IOC`/`FOK`/`RETURN`).
 - Advanced Analytics: In addition to standard win rate and drawdown metrics, computes 95% bootstrap confidence intervals for average R, Commission Drag, and Late Entry Drag (win rate before 19:00 IST vs. after 19:00 IST).
 
 ## Installation
@@ -206,21 +208,22 @@ SweepBot supports unattended multi-day operation on an **AWS EC2 Windows** insta
      - If using **AWS Free Plan credits**: `t3.small` (`2 GB` RAM, `2 vCPU`) is recommended so Windows Server + MT5 + Python run with headroom.
      - If using `t2.micro` / `t3.micro` (`1 GB` RAM): configure a `2–4 GB` Windows pagefile (`SystemPropertiesPerformance` / virtual memory), keep only 1 terminal open, close unneeded MT5 charts, and cap MT5 `Tools -> Options -> Charts -> Max bars in chart` to `5000` (and `Max bars in history` to `10000`) to avoid OOM crashes.
    - **Security Group**: Allow inbound RDP (`TCP 3389`) from **My IP** only; SweepBot requires zero open inbound ports.
-2. **Timezone safety**: All trading windows, rollover checks, and file logs (`logs/sweepbot.log`) explicitly operate in IST (`Asia/Kolkata`) and NY time (`America/New_York`), independent of the EC2 Windows OS timezone (UTC by default).
-3. **MT5 Auto-Reconnect & Credentials**: Configure MT5 credentials and Telegram tokens in `.gitignore`'d `config.json` (or via environment variables `MT5_LOGIN`, `MT5_PASSWORD`, `MT5_SERVER`, `MT5_PATH`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`):
+2. **Timezone safety & broker clock conversion**: All trading windows, rollover checks, and file logs (`logs/sweepbot.log`) explicitly operate in IST (`Asia/Kolkata`) and NY time (`America/New_York`), independent of the EC2 Windows OS timezone (UTC or Australian AEST/AEDT). Broker bar and position timestamps are converted from `mt5_server_tz` (default `"Europe/Athens"` for Vantage `UTC+2`/`UTC+3`) to true UTC/IST, with a startup `MT5 broker server offset verified` check and hourly `[SCALP HEARTBEAT]` diagnostics in `logs/sweepbot.log`.
+3. **MT5 Auto-Reconnect & Credentials**: Configure MT5 credentials and Telegram tokens in `.gitignore`'d `config.json` (or via environment variables `MT5_LOGIN`, `MT5_PASSWORD`, `MT5_SERVER`, `MT5_PATH`, `MT5_SERVER_TZ`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`):
    ```json
    {
      "mt5_login": 12345678,
      "mt5_password": "your-password",
      "mt5_server": "VantageInternational-Demo",
      "mt5_path": "C:\\Program Files\\Vantage Markets MT5 Terminal\\terminal64.exe",
+     "mt5_server_tz": "Europe/Athens",
      "telegram_bot_token": "your-bot-token",
      "telegram_chat_id": "your-chat-id"
    }
    ```
 4. **Important MT5 GUI / RDP note on AWS EC2 Windows**:
    - MetaTrader 5 requires an interactive Windows desktop session for Python's `MetaTrader5` IPC bridge. Keep your user signed in and **disconnect RDP without signing out** (closing the RDP window leaves the desktop session alive; locking the session or choosing *Sign out* stops GUI IPC).
-   - Enable **Algo Trading** (`Ctrl+E`) inside MT5 before launching SweepBot, and save your account login in MT5.
+   - Enable **Algo Trading** (`Ctrl+E`) inside MT5 before launching SweepBot, and save your account login in MT5. Order filling modes (`IOC`/`FOK`/`RETURN`) are detected automatically per symbol.
 5. **Launch continuous 24/7 execution**:
    ```powershell
    python -m sweepbot.cli live --mode live --strategy scalping --symbol EURUSD,GBPUSD,USDJPY
@@ -229,7 +232,7 @@ SweepBot supports unattended multi-day operation on an **AWS EC2 Windows** insta
    ```powershell
    python -m sweepbot.cli live --mode live --strategy scalping --symbol EURUSD,GBPUSD,USDJPY --once
    ```
-6. **Telegram lifecycle alerts**: In addition to entry, breakeven, close, and kill-switch alerts, SweepBot notifies Telegram on session standby (with next session wake time), MT5 connection drops/recoveries, recoverable loop errors, and process termination (`Ctrl+C`, `SIGTERM`, MT5 connection failure, or fatal errors).
+6. **Telegram lifecycle alerts**: In addition to entry, breakeven, close, and kill-switch alerts, SweepBot notifies Telegram on session standby (with next session wake time), MT5 connection drops/recoveries, recoverable loop errors, and process termination (`Ctrl+C`, `SIGTERM`, MT5 connection failure, or fatal errors), with an automatic `certifi` CA fallback for fresh Windows Server VMs.
 
 ## Running the Test Suite
 
