@@ -21,6 +21,7 @@ from pathlib import Path
 import pandas as pd
 
 from sweepbot.config import CFG, TZ_UTC
+from sweepbot.data.timeutil import broker_epoch_series_to_utc
 
 log = logging.getLogger(__name__)
 
@@ -87,8 +88,9 @@ def _download_year(year: int, cfg=CFG) -> pd.DataFrame:
 
         rates = mt5.copy_rates_range(cfg.symbol, mt5.TIMEFRAME_M1, t1, t2)
         if rates is not None and len(rates) > 0:
+            server_tz = getattr(cfg, "mt5_server_tz", None) or "Europe/Athens"
             df_m = pd.DataFrame(rates)
-            df_m["time"] = pd.to_datetime(df_m["time"], unit="s", utc=True)
+            df_m["time"] = broker_epoch_series_to_utc(df_m["time"], server_tz)
             df_m = df_m.set_index("time").rename_axis("timestamp")
             cols = [c for c in ["open", "high", "low", "close", "tick_volume", "spread", "real_volume"] if c in df_m.columns]
             df_m = df_m[cols]

@@ -126,3 +126,22 @@ class TestVerifyTimezone:
         )
         with pytest.raises(ValueError, match="tz-aware"):
             verify_timezone(df)
+
+
+class TestBrokerEpochConversion:
+    def test_europe_athens_winter_and_summer_convert_to_true_utc(self):
+        import pandas as pd
+        from sweepbot.data.timeutil import broker_epoch_series_to_utc, broker_epoch_to_utc
+
+        # Winter (Dec 16, 2026): EET is UTC+2 -> 09:04 EET = 07:04 UTC (12:34 IST)
+        eet_winter_sec = int(pd.Timestamp("2026-12-16 09:04:00", tz="UTC").timestamp())
+        utc_winter = broker_epoch_to_utc(eet_winter_sec, "Europe/Athens")
+        assert utc_winter == pd.Timestamp("2026-12-16 07:04:00", tz="UTC")
+
+        # Summer (June 10, 2026): EEST is UTC+3 -> 10:04 EEST = 07:04 UTC
+        eest_summer_sec = int(pd.Timestamp("2026-06-10 10:04:00", tz="UTC").timestamp())
+        s = broker_epoch_series_to_utc(pd.Series([eest_summer_sec]), "Europe/Athens")
+        assert s.iloc[0] == pd.Timestamp("2026-06-10 07:04:00", tz="UTC")
+
+        # Explicit UTC passes through unchanged
+        assert broker_epoch_to_utc(eet_winter_sec, "UTC") == pd.Timestamp("2026-12-16 09:04:00", tz="UTC")

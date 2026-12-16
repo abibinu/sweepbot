@@ -24,6 +24,7 @@ from typing import Optional
 import pandas as pd
 
 from sweepbot.config import CFG, PIP, TZ_IST, TZ_UTC, pip_size
+from sweepbot.data.timeutil import broker_epoch_series_to_utc, broker_epoch_to_utc
 from sweepbot.live.broker_base import BrokerBase
 from sweepbot.risk import OrderSpec, pip_value_usd_per_lot
 from sweepbot.strategy import Direction
@@ -110,7 +111,9 @@ class MT5Broker(BrokerBase):
 
         self._connected = True
         terminal_info = self._mt5.terminal_info()
-        log.info("MT5 connected: %s", terminal_info)
+        server_tz = getattr(self.cfg, "mt5_server_tz", "Europe/Athens") or "Europe/Athens"
+        log.info("MT5 connected (server_tz=%s): %s", server_tz, terminal_info)
+        self._log_server_clock_check(server_tz)
         if terminal_info and not terminal_info.trade_allowed:
             log.warning(
                 "\n====================================================================\n"
@@ -122,6 +125,42 @@ class MT5Broker(BrokerBase):
         # ── State Recovery (SDD §9 CRITICAL) ────────────────────────────────
         self._recover_state()
         return True
+
+    def _log_server_clock_check(self, server_tz: str) -> None:
+        """Compare live MT5 tick clock against UTC to flag any broker_tz mismatch."""
+        try:
+            now_utc = dt.datetime.now(TZ_UTC)
+            if now_utc.weekday() >= 5:
+                return
+            actual_sym = self.resolve_symbol(self.cfg.symbol)
+            tick = self._mt5.symbol_info_tick(actual_sym)
+            tick_epoch = getattr(tick, "time", None)
+            if not isinstance(tick_epoch, (int, float)) or tick_epoch <= 0:
+                return
+            diff_sec = float(tick_epoch) - now_utc.timestamp()
+            if abs(diff_sec) > 14 * 3600:
+                return
+            detected_offset_h = round(diff_sec / 1800) / 2.0
+            if server_tz.upper() == "UTC":
+                expected_offset_h = 0.0
+            else:
+                from zoneinfo import ZoneInfo
+                expected_offset_h = round(
+                    now_utc.astimezone(ZoneInfo(server_tz)).utcoffset().total_seconds() / 1800
+                ) / 2.0
+            if abs(detected_offset_h - expected_offset_h) >= 0.5:
+                log.warning(
+                    "[CLOCK MISMATCH] MT5 tick offset is UTC%+.1fh, but mt5_server_tz=%s is UTC%+.1fh! "
+                    "Set mt5_server_tz in config.json or MT5_SERVER_TZ to match your broker server.",
+                    detected_offset_h, server_tz, expected_offset_h,
+                )
+            else:
+                log.info(
+                    "MT5 broker server offset verified: UTC%+.1fh (matches %s)",
+                    detected_offset_h, server_tz,
+                )
+        except Exception:
+            pass
 
     def ensure_connected(self, max_retries: int = 3, retry_delay_sec: float = 5.0) -> bool:
         """
@@ -282,7 +321,7 @@ class MT5Broker(BrokerBase):
             "magic": 20261026,         # magic number for this bot
             "comment": f"sweepbot {order.signal.level_name}",
             "type_time": mt5.ORDER_TIME_GTC,
-            "type_filling": mt5.ORDER_FILLING_IOC,
+            "type_filling": self._resolve_filling_mode(symbol),
         }
 
         result = mt5.order_send(request)
@@ -334,7 +373,7 @@ class MT5Broker(BrokerBase):
             "magic": 20261026,
             "comment": "sweepbot time-exit",
             "type_time": mt5.ORDER_TIME_GTC,
-            "type_filling": mt5.ORDER_FILLING_IOC,
+            "type_filling": self._resolve_filling_mode(symbol),
         }
 
         result = mt5.order_send(request)
@@ -348,6 +387,25 @@ class MT5Broker(BrokerBase):
         log.info("[MT5] Closed position ticket=%s (%s) @ %.5f", ticket, symbol, result.price)
         self._recovered_tickets.discard(ticket)
         return True
+
+    def _resolve_filling_mode(self, symbol: str) -> int:
+        """Select supported MT5 order filling mode (IOC / FOK / RETURN) for *symbol*."""
+        mt5 = self._mt5
+        ioc = getattr(mt5, "ORDER_FILLING_IOC", 1)
+        fok = getattr(mt5, "ORDER_FILLING_FOK", 0)
+        ret = getattr(mt5, "ORDER_FILLING_RETURN", 2)
+        try:
+            info = mt5.symbol_info(symbol)
+            mode_mask = getattr(info, "filling_mode", None)
+            if isinstance(mode_mask, int) and mode_mask > 0:
+                if mode_mask & 2:
+                    return ioc
+                if mode_mask & 1:
+                    return fok
+                return ret
+        except Exception:
+            pass
+        return ioc
 
     def _round_price(self, symbol: str, price: float) -> float:
         """Round price/SL/TP to the broker symbol's configured decimal digits."""
@@ -370,6 +428,7 @@ class MT5Broker(BrokerBase):
             positions = mt5.positions_get()
         if positions is None:
             return []
+        server_tz = getattr(self.cfg, "mt5_server_tz", None) or "Europe/Athens"
         result = []
         for p in positions:
             pos_sym = getattr(p, "symbol", None)
@@ -382,7 +441,7 @@ class MT5Broker(BrokerBase):
                 "open_price": p.price_open,
                 "sl": p.sl,
                 "tp": p.tp,
-                "open_time": pd.Timestamp(p.time, unit="s", tz=TZ_UTC).tz_convert(TZ_IST),
+                "open_time": broker_epoch_to_utc(p.time, server_tz).tz_convert(TZ_IST),
             })
         return result
 
@@ -402,8 +461,9 @@ class MT5Broker(BrokerBase):
         if rates is None or len(rates) == 0:
             return pd.DataFrame()
 
+        server_tz = getattr(self.cfg, "mt5_server_tz", None) or "Europe/Athens"
         df = pd.DataFrame(rates)
-        df["time"] = pd.to_datetime(df["time"], unit="s", utc=True)
+        df["time"] = broker_epoch_series_to_utc(df["time"], server_tz)
         df = df.set_index("time").rename_axis("timestamp")
         df = df[["open", "high", "low", "close", "tick_volume"]]
         return df.sort_index()

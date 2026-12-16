@@ -212,6 +212,10 @@ class Config:
             if mt5_p:
                 object.__setattr__(self, "mt5_path", str(mt5_p))
 
+        if self.mt5_server_tz is None:
+            srv_tz = os.environ.get("MT5_SERVER_TZ") or local_cfg.get("mt5_server_tz") or "Europe/Athens"
+            object.__setattr__(self, "mt5_server_tz", str(srv_tz))
+
     @classmethod
     def for_symbol(cls, symbol: str, **overrides) -> "Config":
         """Instantiate Config with calibrated defaults for the given symbol."""
@@ -243,6 +247,7 @@ class Config:
     mt5_password: str | None = None
     mt5_server: str | None = None
     mt5_path: Optional[str] = None     # Optional terminal64.exe path on Windows VM
+    mt5_server_tz: Optional[str] = None  # Broker server TZ (Vantage MT5 uses Europe/Athens EET/EEST)
 
     # ── Telegram notifications ───────────────────────────────────────────────
     telegram_bot_token: Optional[str] = None

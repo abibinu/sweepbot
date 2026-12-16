@@ -207,11 +207,13 @@ class PaperBroker(BrokerBase):
         rates = mt5.copy_rates_from_pos(actual_sym, mt5.TIMEFRAME_M1, 0, count)
         if rates is None:
             return pd.DataFrame()
+        from sweepbot.data.timeutil import broker_epoch_series_to_utc
+        server_tz = getattr(self.cfg, "mt5_server_tz", None) or "Europe/Athens"
         df = pd.DataFrame(rates)
-        df["time"] = pd.to_datetime(df["time"], unit="s", utc=True)
+        df["time"] = broker_epoch_series_to_utc(df["time"], server_tz)
         df = df.set_index("time").rename_axis("timestamp")
         df = df[["open", "high", "low", "close", "tick_volume"]]
-        return df
+        return df.sort_index()
 
     # ── Paper-specific helpers ────────────────────────────────────────────────
 

@@ -61,6 +61,32 @@ def localize_utc(ts: pd.Timestamp | dt.datetime) -> pd.Timestamp:
     return pd.Timestamp(ts).tz_localize(TZ_UTC)
 
 
+def broker_epoch_to_utc(epoch_sec: int | float, server_tz: str = "Europe/Athens") -> pd.Timestamp:
+    """
+    Convert an MT5 broker-server POSIX epoch (wall-clock encoded) to true UTC.
+    Vantage MT5 encodes bar/position times in EET/EEST (Europe/Athens) rather than UTC.
+    """
+    ts = pd.Timestamp(epoch_sec, unit="s")
+    if not server_tz or server_tz.upper() == "UTC":
+        return ts.tz_localize(TZ_UTC)
+    return ts.tz_localize(
+        ZoneInfo(server_tz), ambiguous=False, nonexistent="shift_forward"
+    ).tz_convert(TZ_UTC)
+
+
+def broker_epoch_series_to_utc(
+    epoch_series: pd.Series,
+    server_tz: str = "Europe/Athens",
+) -> pd.Series:
+    """Convert a Series of MT5 broker-server POSIX epochs to tz-aware UTC Timestamps."""
+    dt_naive = pd.to_datetime(epoch_series, unit="s")
+    if not server_tz or server_tz.upper() == "UTC":
+        return dt_naive.dt.tz_localize(TZ_UTC)
+    return dt_naive.dt.tz_localize(
+        ZoneInfo(server_tz), ambiguous=False, nonexistent="shift_forward"
+    ).dt.tz_convert(TZ_UTC)
+
+
 # ── DST-aware NY-open reference ───────────────────────────────────────────────
 
 def ny_open_ist(date: dt.date) -> pd.Timestamp:

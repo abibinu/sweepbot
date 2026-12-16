@@ -58,8 +58,8 @@ def _next_m15_close(now: pd.Timestamp, cfg=CFG) -> pd.Timestamp:
 
 
 def _next_m1_close(now: pd.Timestamp) -> pd.Timestamp:
-    """Return the next minute boundary plus a one-second bar-finalization buffer."""
-    return now.floor("min") + pd.Timedelta(minutes=1, seconds=1)
+    """Return the next minute boundary plus a 3-second bar-finalization buffer."""
+    return now.floor("min") + pd.Timedelta(minutes=1, seconds=3)
 
 
 def _session_bounds_for_date(
@@ -692,6 +692,7 @@ def _run_scalp_session(
 
     bar_count = 0
     end_reason = "session-complete"
+    last_heartbeat_hour = -1
     while max_bars is None or bar_count < max_bars:
         now = _now_ist()
         if now >= time_exit and max_bars is None:
@@ -751,6 +752,10 @@ def _run_scalp_session(
             bar_count += 1
             continue
 
+        emit_heartbeat = now.hour != last_heartbeat_hour
+        if emit_heartbeat:
+            last_heartbeat_hour = now.hour
+
         for sym in symbols:
             cfg_s = cfg_map[sym]
             if sum(trades_today.values()) >= cfg.scalp_max_portfolio_trades_per_day:
@@ -772,17 +777,50 @@ def _run_scalp_session(
                 continue
             closed_bars = bars.loc[bars.index < closed_before]
             if closed_bars.empty:
+                if emit_heartbeat:
+                    log.warning(
+                        "[SCALP HEARTBEAT] %s: 0 closed bars before %s IST (raw range %s..%s IST)",
+                        sym,
+                        closed_before.tz_convert(TZ_IST).strftime("%H:%M"),
+                        bars.index.min().tz_convert(TZ_IST).strftime("%H:%M"),
+                        bars.index.max().tz_convert(TZ_IST).strftime("%H:%M"),
+                    )
                 continue
             bar_time = closed_bars.index[-1]
             if last_seen.get(sym) == closed_before:
                 continue
             last_seen[sym] = closed_before
-            if (closed_before - bar_time).total_seconds() > 120:
-                log.warning("Latest completed M1 bar for %s is stale; skipping signal check.", sym)
+            lag_sec = (closed_before - bar_time).total_seconds()
+            if emit_heartbeat:
+                log.info(
+                    "[SCALP HEARTBEAT] %s scanning | bar_ist=%s | lag=%.0fs | trades=%d/%d",
+                    sym,
+                    bar_time.tz_convert(TZ_IST).strftime("%Y-%m-%d %H:%M"),
+                    lag_sec,
+                    trades_today[sym],
+                    cfg_s.scalp_max_trades_per_day,
+                )
+            if lag_sec > 120:
+                log.warning(
+                    "Latest completed M1 bar for %s is stale (%s vs %s, %.0fs lag); skipping.",
+                    sym,
+                    bar_time.tz_convert(TZ_IST).strftime("%H:%M"),
+                    closed_before.tz_convert(TZ_IST).strftime("%H:%M"),
+                    lag_sec,
+                )
                 continue
 
             signal = latest_scalp_signal(closed_bars, cfg_s)
-            if signal is None or signal.entry_bar_time.tz_convert("UTC") != closed_before:
+            if signal is None:
+                continue
+            if signal.entry_bar_time.tz_convert("UTC") != closed_before:
+                log.debug(
+                    "[SCALP] %s latest signal entry_bar=%s != closed_before=%s (bar_time=%s)",
+                    sym,
+                    signal.entry_bar_time.tz_convert(TZ_IST).strftime("%H:%M"),
+                    closed_before.tz_convert(TZ_IST).strftime("%H:%M"),
+                    bar_time.tz_convert(TZ_IST).strftime("%H:%M"),
+                )
                 continue
             if dry_run:
                 log.info("[DRY RUN] M%d scalp signal on %s: %s", cfg_s.scalp_tf_minutes, sym, signal)

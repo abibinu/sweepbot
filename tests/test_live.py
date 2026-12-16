@@ -760,3 +760,36 @@ class TestContinuousDaemonAndMT5Resilience:
         assert len(calls) == 2
         assert calls[0] is None
         assert calls[1] is not None
+
+    def test_mt5_get_m1_bars_converts_server_time_and_resolves_filling_mode(self):
+        import numpy as np
+
+        mock_mt5 = MagicMock()
+        mock_mt5.SYMBOL_TRADE_MODE_FULL = 4
+        mock_mt5.ORDER_FILLING_FOK = 0
+        mock_mt5.ORDER_FILLING_IOC = 1
+        mock_mt5.ORDER_FILLING_RETURN = 2
+        mock_mt5.TIMEFRAME_M1 = 1
+
+        # Vantage EET winter time: 09:04 server wall clock = 07:04 UTC = 12:34 IST
+        srv_epoch = int(pd.Timestamp("2026-12-16 09:04:00", tz="UTC").timestamp())
+        rates = np.array(
+            [(srv_epoch, 1.0500, 1.0510, 1.0490, 1.0505, 50)],
+            dtype=[
+                ("time", "i8"), ("open", "f8"), ("high", "f8"),
+                ("low", "f8"), ("close", "f8"), ("tick_volume", "i8"),
+            ],
+        )
+        mock_mt5.copy_rates_from_pos.return_value = rates
+        mock_mt5.symbol_info.return_value = MagicMock(trade_mode=4, visible=True, filling_mode=1)
+
+        broker = MT5Broker(cfg=CFG)
+        broker._mt5 = mock_mt5
+        broker._connected = True
+
+        bars = broker.get_m1_bars("EURUSD", 1)
+        assert bars.index[0] == pd.Timestamp("2026-12-16 07:04:00", tz="UTC")
+        assert broker._resolve_filling_mode("EURUSD") == 0  # FOK when bit 1 is set
+
+        mock_mt5.symbol_info.return_value = MagicMock(trade_mode=4, visible=True, filling_mode=2)
+        assert broker._resolve_filling_mode("EURUSD") == 1  # IOC when bit 2 is set
