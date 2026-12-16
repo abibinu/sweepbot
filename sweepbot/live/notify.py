@@ -18,7 +18,9 @@ from __future__ import annotations
 import html
 import json
 import logging
+import queue
 import ssl
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -45,18 +47,55 @@ def _certifi_ssl_context() -> Optional[ssl.SSLContext]:
 
 
 class TelegramNotifier:
-    """Sends trading notifications to a Telegram chat."""
+    """Sends trading notifications to a Telegram chat (non-blocking worker + flush)."""
 
     def __init__(self, bot_token: Optional[str] = None, chat_id: Optional[str] = None):
         self.bot_token = bot_token
         self.chat_id = chat_id
         self._enabled = bool(bot_token and chat_id)
+        self._queue: queue.Queue[str] = queue.Queue()
+        self._worker: Optional[threading.Thread] = None
+        self._worker_lock = threading.Lock()
 
     @property
     def is_enabled(self) -> bool:
         return self._enabled
 
-    def send_message(self, text: str) -> bool:
+    def _ensure_worker(self) -> None:
+        with self._worker_lock:
+            if self._worker is None or not self._worker.is_alive():
+                self._worker = threading.Thread(
+                    target=self._drain_loop, name="telegram-notifier", daemon=True
+                )
+                self._worker.start()
+
+    def _drain_loop(self) -> None:
+        while True:
+            text = self._queue.get()
+            try:
+                self._post_message(text)
+            except Exception as exc:
+                log.warning("[TELEGRAM] Background worker error: %s", exc)
+            finally:
+                self._queue.task_done()
+
+    def _enqueue(self, text: str) -> None:
+        if not self._enabled:
+            return
+        self._ensure_worker()
+        self._queue.put(text)
+
+    def flush(self, timeout: float = 5.0) -> None:
+        """Wait briefly for queued background notifications to finish sending."""
+        if not self._enabled or self._worker is None:
+            return
+        import time as _time
+        ev = threading.Event()
+        end = _time.monotonic() + timeout
+        while self._queue.unfinished_tasks > 0 and _time.monotonic() < end:
+            ev.wait(0.02)
+
+    def _post_message(self, text: str) -> bool:
         if not self._enabled:
             return False
 
@@ -94,6 +133,15 @@ class TelegramNotifier:
             log.warning("[TELEGRAM] Notification failed: %s", e)
             return False
 
+    def send_message(self, text: str, async_send: bool = False) -> bool:
+        """Send a Telegram message synchronously by default, or enqueue if async_send=True."""
+        if not self._enabled:
+            return False
+        if async_send:
+            self._enqueue(text)
+            return True
+        return self._post_message(text)
+
     def notify_startup(
         self,
         date_str: str,
@@ -110,7 +158,7 @@ class TelegramNotifier:
             f"<b>Starting Equity:</b> ${equity:,.2f}\n"
             f"<b>Kill Switch (-1.5%):</b> ${kill_threshold:,.2f}"
         )
-        self.send_message(msg)
+        self._enqueue(msg)
 
     def notify_order(self, order: OrderSpec, ticket: str) -> None:
         direction = "BUY" if order.direction.name == "LONG" else "SELL"
@@ -125,7 +173,7 @@ class TelegramNotifier:
             f"<b>Risk Amount:</b> ${order.risk_amount_usd:,.2f}\n"
             f"<b>Ticket:</b> {ticket}"
         )
-        self.send_message(msg)
+        self._enqueue(msg)
 
     def notify_breakeven(
         self,
@@ -141,7 +189,7 @@ class TelegramNotifier:
             f"<b>Ticket:</b> {html.escape(str(ticket))}\n"
             f"<b>New SL:</b> {new_sl:.5f} ({trig_text}, risk removed)"
         )
-        self.send_message(msg)
+        self._enqueue(msg)
 
     def notify_close(
         self,
@@ -161,7 +209,7 @@ class TelegramNotifier:
             f"<b>Exit Price:</b> {exit_price:.5f}\n"
             f"<b>P&L:</b> {pnl_usd:+.2f} USD ({net_r:+.2f}R)"
         )
-        self.send_message(msg)
+        self._enqueue(msg)
 
     def notify_kill_switch(self, current_balance: float, threshold: float) -> None:
         msg = (
@@ -169,7 +217,7 @@ class TelegramNotifier:
             f"Current Balance: ${current_balance:,.2f} <= ${threshold:,.2f}\n"
             f"All positions closed. Standing by until next trading day."
         )
-        self.send_message(msg)
+        self._enqueue(msg)
 
     def notify_session_end(
         self,
@@ -194,7 +242,7 @@ class TelegramNotifier:
             f"<b>Current Equity:</b> ${equity:,.2f}"
             f"{next_line}"
         )
-        self.send_message(msg)
+        self._enqueue(msg)
 
     def notify_connection(self, status: str, details: str = "") -> None:
         det_line = f"\n<b>Details:</b> {html.escape(details)}" if details else ""
@@ -203,7 +251,7 @@ class TelegramNotifier:
             f"<b>Status:</b> {html.escape(status)}"
             f"{det_line}"
         )
-        self.send_message(msg)
+        self._enqueue(msg)
 
     def notify_error(self, context: str, error_msg: str) -> None:
         msg = (
@@ -211,7 +259,7 @@ class TelegramNotifier:
             f"<b>Context:</b> {html.escape(context)}\n"
             f"<b>Error:</b> {html.escape(error_msg)}"
         )
-        self.send_message(msg)
+        self._enqueue(msg)
 
     def notify_termination(
         self,
@@ -227,4 +275,5 @@ class TelegramNotifier:
             f"<b>Reason:</b> {html.escape(reason)}"
             f"{det_line}"
         )
-        self.send_message(msg)
+        self.flush(timeout=5.0)
+        self._post_message(msg)

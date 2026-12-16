@@ -61,29 +61,38 @@ def localize_utc(ts: pd.Timestamp | dt.datetime) -> pd.Timestamp:
     return pd.Timestamp(ts).tz_localize(TZ_UTC)
 
 
-def broker_epoch_to_utc(epoch_sec: int | float, server_tz: str = "Europe/Athens") -> pd.Timestamp:
+def broker_epoch_to_utc(epoch_sec: int | float, server_tz: str = "US_EET") -> pd.Timestamp:
     """
     Convert an MT5 broker-server POSIX epoch (wall-clock encoded) to true UTC.
-    Vantage MT5 encodes bar/position times in EET/EEST (Europe/Athens) rather than UTC.
+    Vantage MT5 aligns 00:00 server rollover to 17:00 NY year-round (US_EET / NY+7).
+    Also supports any IANA zone (e.g. 'Europe/Athens') or 'UTC'.
     """
     ts = pd.Timestamp(epoch_sec, unit="s")
-    if not server_tz or server_tz.upper() == "UTC":
+    tz_key = (server_tz or "US_EET").strip()
+    if tz_key.upper() == "UTC":
         return ts.tz_localize(TZ_UTC)
+    if tz_key.upper() in ("US_EET", "NY+7"):
+        ny_wall = ts - pd.Timedelta(hours=7)
+        return ny_wall.tz_localize(TZ_NY, ambiguous=False, nonexistent="shift_forward").tz_convert(TZ_UTC)
     return ts.tz_localize(
-        ZoneInfo(server_tz), ambiguous=False, nonexistent="shift_forward"
+        ZoneInfo(tz_key), ambiguous=False, nonexistent="shift_forward"
     ).tz_convert(TZ_UTC)
 
 
 def broker_epoch_series_to_utc(
     epoch_series: pd.Series,
-    server_tz: str = "Europe/Athens",
+    server_tz: str = "US_EET",
 ) -> pd.Series:
     """Convert a Series of MT5 broker-server POSIX epochs to tz-aware UTC Timestamps."""
     dt_naive = pd.to_datetime(epoch_series, unit="s")
-    if not server_tz or server_tz.upper() == "UTC":
+    tz_key = (server_tz or "US_EET").strip()
+    if tz_key.upper() == "UTC":
         return dt_naive.dt.tz_localize(TZ_UTC)
+    if tz_key.upper() in ("US_EET", "NY+7"):
+        ny_wall = dt_naive - pd.Timedelta(hours=7)
+        return ny_wall.dt.tz_localize(TZ_NY, ambiguous=False, nonexistent="shift_forward").dt.tz_convert(TZ_UTC)
     return dt_naive.dt.tz_localize(
-        ZoneInfo(server_tz), ambiguous=False, nonexistent="shift_forward"
+        ZoneInfo(tz_key), ambiguous=False, nonexistent="shift_forward"
     ).dt.tz_convert(TZ_UTC)
 
 

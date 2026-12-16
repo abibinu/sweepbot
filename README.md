@@ -208,15 +208,15 @@ SweepBot supports unattended multi-day operation on an **AWS EC2 Windows** insta
      - If using **AWS Free Plan credits**: `t3.small` (`2 GB` RAM, `2 vCPU`) is recommended so Windows Server + MT5 + Python run with headroom.
      - If using `t2.micro` / `t3.micro` (`1 GB` RAM): configure a `2–4 GB` Windows pagefile (`SystemPropertiesPerformance` / virtual memory), keep only 1 terminal open, close unneeded MT5 charts, and cap MT5 `Tools -> Options -> Charts -> Max bars in chart` to `5000` (and `Max bars in history` to `10000`) to avoid OOM crashes.
    - **Security Group**: Allow inbound RDP (`TCP 3389`) from **My IP** only; SweepBot requires zero open inbound ports.
-2. **Timezone safety & broker clock conversion**: All trading windows, rollover checks, and file logs (`logs/sweepbot.log`) explicitly operate in IST (`Asia/Kolkata`) and NY time (`America/New_York`), independent of the EC2 Windows OS timezone (UTC or Australian AEST/AEDT). Broker bar and position timestamps are converted from `mt5_server_tz` (default `"Europe/Athens"` for Vantage `UTC+2`/`UTC+3`) to true UTC/IST, with a startup `MT5 broker server offset verified` check and hourly `[SCALP HEARTBEAT]` diagnostics in `logs/sweepbot.log`.
-3. **MT5 Auto-Reconnect & Credentials**: Configure MT5 credentials and Telegram tokens in `.gitignore`'d `config.json` (or via environment variables `MT5_LOGIN`, `MT5_PASSWORD`, `MT5_SERVER`, `MT5_PATH`, `MT5_SERVER_TZ`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`):
+2. **Timezone safety & broker clock conversion**: All trading windows, rollover checks, and file logs (`logs/sweepbot.log`) explicitly operate in IST (`Asia/Kolkata`) and NY time (`America/New_York`), independent of the EC2 Windows OS timezone (UTC or Australian AEST/AEDT). Broker bar and position timestamps default to `"US_EET"` (`NY+7`, matching Vantage's `17:00 NY = 00:00` server rollover across both EU and US DST switches), with a startup and per-session `verify_server_clock()` gate and hourly `[SCALP HEARTBEAT]` diagnostics in `logs/sweepbot.log`.
+3. **MT5 Auto-Reconnect & Credentials**: Configure MT5 credentials and Telegram tokens in `.gitignore`'d `config.json` (or via environment variables `MT5_LOGIN`, `MT5_PASSWORD`, `MT5_SERVER`, `MT5_PATH`, `MT5_SERVER_TZ`, `MT5_DEVIATION`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`):
    ```json
    {
      "mt5_login": 12345678,
      "mt5_password": "your-password",
      "mt5_server": "VantageInternational-Demo",
      "mt5_path": "C:\\Program Files\\Vantage Markets MT5 Terminal\\terminal64.exe",
-     "mt5_server_tz": "Europe/Athens",
+     "mt5_server_tz": "US_EET",
      "telegram_bot_token": "your-bot-token",
      "telegram_chat_id": "your-chat-id"
    }

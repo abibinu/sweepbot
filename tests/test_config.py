@@ -98,11 +98,17 @@ class TestConfigCredentialLoading:
         assert cfg.mt5_path == r"C:\MT5\terminal64.exe"
         assert cfg.telegram_bot_token == "tok_json"
         assert cfg.telegram_chat_id == "998877"
+        assert cfg.mt5_deviation == 5
+        assert cfg.mt5_server_tz == "US_EET"
+        assert cfg.max_entry_slippage_r == 0.10
+        assert Config(strategy_mode="scalping").enable_breakeven is False
 
         # Environment variables take precedence over config.json, and explicit args override both
         monkeypatch.setenv("MT5_LOGIN", "7654321")
         monkeypatch.setenv("MT5_SERVER", "Env-Server")
+        monkeypatch.setenv("MT5_DEVIATION", "8")
         cfg_env = Config(mt5_password="explicit_pw")
         assert cfg_env.mt5_login == 7654321
         assert cfg_env.mt5_server == "Env-Server"
         assert cfg_env.mt5_password == "explicit_pw"
+        assert cfg_env.mt5_deviation == 8

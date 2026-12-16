@@ -362,6 +362,7 @@ class TestPortfolioLiveRunner:
         )
 
     def test_portfolio_runner_clean_single_bar_execution(self, monkeypatch):
+        from dataclasses import replace
         from sweepbot.levels import DayLevels
         from sweepbot.live.runner import run_live
 
@@ -399,6 +400,7 @@ class TestPortfolioLiveRunner:
         run_live(
             broker=mock_broker,
             symbols=["EURUSD"],
+            cfg=replace(CFG, telegram_bot_token="", telegram_chat_id=""),
             dry_run=True,
             wait_for_arm=False,
             max_bars=1,
@@ -409,6 +411,7 @@ class TestPortfolioLiveRunner:
         assert mock_broker.get_account_balance.called
 
     def test_portfolio_runner_kill_switch(self, monkeypatch):
+        from dataclasses import replace
         from sweepbot.levels import DayLevels
         from sweepbot.live.runner import run_live
 
@@ -443,6 +446,7 @@ class TestPortfolioLiveRunner:
         run_live(
             broker=mock_broker,
             symbols=["EURUSD"],
+            cfg=replace(CFG, telegram_bot_token="", telegram_chat_id=""),
             dry_run=True,
             wait_for_arm=False,
             max_bars=1,
@@ -825,3 +829,238 @@ class TestContinuousDaemonAndMT5Resilience:
         bars = broker.get_m1_bars("GBPUSD", 250)
         assert mock_mt5.copy_rates_from_pos.call_count == 2
         assert bars.index[0] == pd.Timestamp("2026-12-16 04:34:00", tz="UTC")
+
+    def test_mt5_magic_number_filters_and_protects_manual_trades(self):
+        mock_mt5 = MagicMock()
+        manual_pos = MagicMock(
+            ticket=101, symbol="EURUSD+", type=0, volume=1.0,
+            price_open=1.08, sl=1.07, tp=1.10, magic=0, time=1749550000,
+        )
+        bot_pos = MagicMock(
+            ticket=202, symbol="EURUSD+", type=0, volume=0.2,
+            price_open=1.08, sl=1.07, tp=1.10, magic=MT5Broker.MAGIC, time=1749550000,
+        )
+        mock_mt5.positions_get.side_effect = lambda **kw: (
+            [manual_pos] if kw.get("ticket") == 101 else [manual_pos, bot_pos]
+        )
+
+        broker = MT5Broker(cfg=CFG)
+        broker._mt5 = mock_mt5
+        broker._connected = True
+
+        positions = broker.get_open_positions()
+        assert [p["ticket"] for p in positions] == ["202"]
+        assert broker.close_position("101") is False
+        mock_mt5.order_send.assert_not_called()
+
+    def test_mt5_get_m1_bars_drops_forming_current_minute_bar(self, monkeypatch):
+        import numpy as np
+        from dataclasses import replace
+
+        cfg_utc = replace(CFG, mt5_server_tz="UTC")
+        fixed_now = pd.Timestamp("2026-12-16 10:05:30", tz="UTC")
+        orig_now = pd.Timestamp.now
+        monkeypatch.setattr(
+            "sweepbot.live.mt5.pd.Timestamp.now",
+            classmethod(lambda cls, tz=None: fixed_now if tz else orig_now()),
+        )
+
+        closed_epoch = int(pd.Timestamp("2026-12-16 10:04:00", tz="UTC").timestamp())
+        forming_epoch = int(pd.Timestamp("2026-12-16 10:05:00", tz="UTC").timestamp())
+        dtype = [
+            ("time", "i8"), ("open", "f8"), ("high", "f8"),
+            ("low", "f8"), ("close", "f8"), ("tick_volume", "i8"),
+        ]
+        rates = np.array(
+            [
+                (closed_epoch, 1.05, 1.051, 1.049, 1.0505, 20),
+                (forming_epoch, 1.0505, 1.052, 1.050, 1.051, 5),
+            ],
+            dtype=dtype,
+        )
+
+        mock_mt5 = MagicMock()
+        mock_mt5.SYMBOL_TRADE_MODE_FULL = 4
+        mock_mt5.symbol_info.return_value = MagicMock(trade_mode=4, visible=True)
+        mock_mt5.copy_rates_from_pos.return_value = rates
+
+        broker = MT5Broker(cfg=cfg_utc)
+        broker._mt5 = mock_mt5
+        broker._connected = True
+
+        closed_bars = broker.get_m1_bars("EURUSD", 2, closed_only=True)
+        assert list(closed_bars.index) == [pd.Timestamp("2026-12-16 10:04:00", tz="UTC")]
+        all_bars = broker.get_m1_bars("EURUSD", 2, closed_only=False)
+        assert len(all_bars) == 2
+
+    def test_mt5_place_order_requote_partial_stops_level_and_deal_commission(self, monkeypatch):
+        from dataclasses import replace
+
+        monkeypatch.setattr("sweepbot.live.mt5.time.sleep", lambda _s: None)
+        cfg = replace(CFG, mt5_deviation=12)
+        mock_mt5 = MagicMock()
+        mock_mt5.TRADE_RETCODE_DONE = 10009
+        mock_mt5.TRADE_RETCODE_DONE_PARTIAL = 10010
+        mock_mt5.TRADE_RETCODE_REQUOTE = 10004
+        mock_mt5.ORDER_TYPE_BUY = 0
+        mock_mt5.ORDER_TYPE_SELL = 1
+        mock_mt5.TRADE_ACTION_DEAL = 1
+        mock_mt5.ORDER_TIME_GTC = 0
+        mock_mt5.ORDER_FILLING_IOC = 1
+        mock_mt5.SYMBOL_TRADE_MODE_FULL = 4
+
+        mock_mt5.symbol_info.return_value = MagicMock(
+            trade_mode=4, visible=True, digits=5, filling_mode=2, trade_stops_level=10, point=0.00001
+        )
+        mock_mt5.symbol_info_tick.return_value = MagicMock(bid=1.0900, ask=1.0902)
+        mock_mt5.positions_get.return_value = []
+
+        # Stops violation check: SL within 10 points (0.00010) of entry is rejected
+        broker = MT5Broker(cfg=cfg)
+        broker._mt5 = mock_mt5
+        broker._connected = True
+        bad_order = _make_dummy_order(
+            direction=Direction.LONG, entry_price=1.0902, stop_price=1.09015, target_price=1.0940, risk_pips=0.5
+        )
+        assert broker.place_order(bad_order) is None
+        mock_mt5.order_send.assert_not_called()
+
+        # Requote retries once and succeeds on DONE_PARTIAL with fill=1.0902, vol=0.05
+        req_res = MagicMock(retcode=10004, comment="Requote")
+        partial_res = MagicMock(retcode=10010, order=88801, price=1.0902, volume=0.05)
+        mock_mt5.order_send.side_effect = [req_res, partial_res]
+
+        ok_order = _make_dummy_order(
+            direction=Direction.LONG, entry_price=1.0900, stop_price=1.0880, target_price=1.0940, risk_pips=20.0, lot_size=0.10
+        )
+        ticket = broker.place_order(ok_order)
+        assert ticket == "88801"
+        assert mock_mt5.order_send.call_count == 2
+        assert mock_mt5.order_send.call_args[0][0]["deviation"] == 12
+        tracked = broker._active_orders["88801"]
+        assert tracked.entry_price == pytest.approx(1.0902)
+        assert tracked.lot_size == pytest.approx(0.05)
+        assert tracked.risk_pips == pytest.approx(22.0)
+
+        # check_sl_tp uses real profit + swap + commission across deals
+        entry_deal = MagicMock(profit=0.0, swap=0.0, commission=-0.15, price=1.0902)
+        exit_deal = MagicMock(profit=22.0, swap=-0.05, commission=-0.15, price=1.0946)
+        mock_mt5.history_deals_get.return_value = [entry_deal, exit_deal]
+        mock_notifier = MagicMock()
+        closed = broker.check_sl_tp(notifier=mock_notifier)
+        assert closed == ["88801"]
+        call_kw = mock_notifier.notify_close.call_args.kwargs
+        assert call_kw["pnl_usd"] == pytest.approx(21.65)
+
+    def test_runner_refuses_scalp_session_on_clock_mismatch(self, monkeypatch):
+        from dataclasses import replace
+        from sweepbot.live import runner
+
+        cfg = replace(CFG, strategy_mode="scalping")
+        monkeypatch.setattr(runner, "_now_ist", lambda: pd.Timestamp("2026-12-16 12:31:00", tz=TZ_IST))
+
+        fake_broker = MagicMock()
+        fake_broker.get_account_balance.return_value = 10_000.0
+        fake_broker.get_m1_bars.return_value = pd.DataFrame()
+        fake_broker.verify_server_clock.return_value = (False, "tick offset +0.0h != +2.0h")
+        fake_notifier = MagicMock(is_enabled=True)
+
+        _, reason, trades, _ = runner._run_scalp_session(
+            broker=fake_broker, symbols=["EURUSD"], cfg=cfg, dry_run=False,
+            poll_interval_sec=0.01, wait_for_arm=False, max_bars=None,
+            skip_bar_wait=True, notifier=fake_notifier,
+        )
+        assert reason == "clock-mismatch"
+        assert trades == 0
+        fake_notifier.notify_error.assert_called_once()
+
+    def test_loader_index_dedup_verify_tz_warn_and_current_year_refresh(self, monkeypatch, tmp_path):
+        import datetime as dt
+        import numpy as np
+        from dataclasses import replace
+        from sweepbot.data import loader
+
+        cur_year = dt.datetime.now(loader.TZ_UTC).year
+
+        # Identical OHLCV at two timestamps must BOTH survive; duplicate timestamp keeps last
+        t1 = int(pd.Timestamp(f"{cur_year}-02-01 09:00:00", tz="UTC").timestamp())
+        t2 = int(pd.Timestamp(f"{cur_year}-02-01 09:01:00", tz="UTC").timestamp())
+        rates_m1 = np.array(
+            [
+                (t1, 1.05, 1.05, 1.05, 1.05, 10),
+                (t1, 1.05, 1.05, 1.05, 1.05, 99),
+                (t2, 1.05, 1.05, 1.05, 1.05, 10),
+            ],
+            dtype=[
+                ("time", "i8"), ("open", "f8"), ("high", "f8"),
+                ("low", "f8"), ("close", "f8"), ("tick_volume", "i8"),
+            ],
+        )
+
+        mock_mt5 = MagicMock()
+        mock_mt5.copy_rates_range.side_effect = [rates_m1] + [None] * 11
+        monkeypatch.setattr(loader, "_get_mt5", lambda: mock_mt5)
+        monkeypatch.setattr(loader, "_ensure_mt5_connected", lambda cfg: None)
+        monkeypatch.setattr(loader, "verify_timezone", lambda df, verbose=False: True)
+
+        cfg = replace(CFG, data_dir=str(tmp_path), mt5_server_tz="UTC")
+
+        # Write stale parquet covering only Jan of current year
+        stale_idx = pd.DatetimeIndex([pd.Timestamp(f"{cur_year}-01-02 00:00:00", tz="UTC")], name="timestamp")
+        stale_df = pd.DataFrame({"open": [1.0], "high": [1.0], "low": [1.0], "close": [1.0], "tick_volume": [1]}, index=stale_idx)
+        cache_path = tmp_path / f"EURUSD_M1_{cur_year}.parquet"
+        stale_df.to_parquet(cache_path)
+
+        # Request Feb 01 of current year -> cache max < utc_end_req triggers _download_year refresh
+        loaded = loader.load_m1(f"{cur_year}-02-01", f"{cur_year}-02-01", force_download=False, cfg=cfg)
+        assert len(loaded) == 2
+        assert loaded.iloc[0]["tick_volume"] == 99
+
+    def test_mt5_slippage_guard_skips_entry_over_0_1r_and_async_telegram_flushes(self, monkeypatch):
+        import json
+        from sweepbot.live.notify import TelegramNotifier
+
+        mock_mt5 = MagicMock()
+        mock_mt5.SYMBOL_TRADE_MODE_FULL = 4
+        mock_mt5.ORDER_TYPE_BUY = 0
+        mock_mt5.ORDER_FILLING_IOC = 1
+        mock_mt5.symbol_info.return_value = MagicMock(
+            trade_mode=4, visible=True, digits=5, filling_mode=2, trade_stops_level=0
+        )
+        # Live ask drifted +2.5 pips from planned entry (1.09025 vs 1.0900) on 20p risk = 0.125R > 0.10R
+        mock_mt5.symbol_info_tick.return_value = MagicMock(bid=1.09005, ask=1.09025)
+        mock_mt5.positions_get.return_value = []
+
+        broker = MT5Broker(cfg=CFG)
+        broker._mt5 = mock_mt5
+        broker._connected = True
+
+        drifted_order = _make_dummy_order(
+            direction=Direction.LONG, entry_price=1.09000, stop_price=1.08800,
+            target_price=1.09400, risk_pips=20.0,
+        )
+        assert broker.place_order(drifted_order) is None
+        mock_mt5.order_send.assert_not_called()
+
+        # Verify async Telegram background worker + flush delivers queued + termination alerts
+        payloads = []
+
+        class Resp:
+            def read(self):
+                return b'{"ok": true}'
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        monkeypatch.setattr(
+            "urllib.request.urlopen",
+            lambda req, timeout=5: (payloads.append(json.loads(req.data.decode("utf-8"))["text"]), Resp())[1],
+        )
+
+        notifier = TelegramNotifier(bot_token="tok", chat_id="123")
+        notifier.notify_connection("ONLINE", "Background test")
+        notifier.notify_termination("Done", "live", "scalping")
+        assert len(payloads) == 2
+        assert "ONLINE" in payloads[0]
+        assert "TERMINATED" in payloads[1]

@@ -21,7 +21,7 @@ from pathlib import Path
 import pandas as pd
 
 from sweepbot.config import CFG, TZ_UTC
-from sweepbot.data.timeutil import broker_epoch_series_to_utc
+from sweepbot.data.timeutil import broker_epoch_series_to_utc, verify_timezone
 
 log = logging.getLogger(__name__)
 
@@ -88,7 +88,7 @@ def _download_year(year: int, cfg=CFG) -> pd.DataFrame:
 
         rates = mt5.copy_rates_range(cfg.symbol, mt5.TIMEFRAME_M1, t1, t2)
         if rates is not None and len(rates) > 0:
-            server_tz = getattr(cfg, "mt5_server_tz", None) or "Europe/Athens"
+            server_tz = getattr(cfg, "mt5_server_tz", None) or "US_EET"
             df_m = pd.DataFrame(rates)
             df_m["time"] = broker_epoch_series_to_utc(df_m["time"], server_tz)
             df_m = df_m.set_index("time").rename_axis("timestamp")
@@ -103,7 +103,17 @@ def _download_year(year: int, cfg=CFG) -> pd.DataFrame:
             "or load from CSV using --csv <filepath>."
         )
 
-    df = pd.concat(all_frames).drop_duplicates().sort_index()
+    df = pd.concat(all_frames)
+    df = df[~df.index.duplicated(keep="last")].sort_index()
+    try:
+        if not verify_timezone(df, verbose=False):
+            log.warning(
+                "[TIMEZONE CHECK] verify_timezone reported mismatched NFP bar(s) for %s %d "
+                "(check mt5_server_tz or US holiday NFP schedules).",
+                cfg.symbol, year,
+            )
+    except Exception as exc:
+        log.warning("verify_timezone failed for %s %d: %s", cfg.symbol, year, exc)
     log.info("  Got %d bars for %d", len(df), year)
     return df
 
@@ -133,6 +143,11 @@ def load_m1(
 
     years = range(start_date.year, end_date.year + 1)
     frames: list[pd.DataFrame] = []
+    current_year = dt.datetime.now(TZ_UTC).year
+    utc_end_req = min(
+        pd.Timestamp(end_date, tz=TZ_UTC),
+        pd.Timestamp.now(TZ_UTC).floor("min") - pd.Timedelta(hours=1),
+    )
 
     for year in years:
         cache = _cache_path(year, cfg.data_dir, cfg.symbol)
@@ -142,6 +157,19 @@ def load_m1(
             # Ensure tz-aware UTC index after loading from parquet
             if df_year.index.tzinfo is None:
                 df_year.index = df_year.index.tz_localize(TZ_UTC)
+
+            # Refresh current-year cache if cached bars end before requested range
+            if year == current_year and (df_year.empty or df_year.index.max() < utc_end_req):
+                try:
+                    log.info(
+                        "Current-year cache %s ends before %s — refreshing from MT5...",
+                        cache, utc_end_req.strftime("%Y-%m-%d %H:%M UTC"),
+                    )
+                    df_year = _download_year(year, cfg)
+                    df_year.to_parquet(cache)
+                    log.info("Updated cache: %s", cache)
+                except Exception as exc:
+                    log.warning("Could not refresh current-year cache %s (%s); using cached data.", cache, exc)
         else:
             df_year = _download_year(year, cfg)
             df_year.to_parquet(cache)

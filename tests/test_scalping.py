@@ -140,3 +140,29 @@ class TestM5ScalpSignals:
         assert len(capped) == 4
         assert [t.entry_time.date() for t in capped].count(day1.date()) == 2
         assert [t.entry_time.date() for t in capped].count(day2.date()) == 2
+
+    def test_shared_equity_portfolio_backtest_compounds_and_caps_in_time_order(self, capsys):
+        from sweepbot.engine.scalping import run_scalping_portfolio_backtest
+
+        bars_eur = _sweep_reject_m1_bars(start_ist="2025-06-10 10:00:00")
+        bars_gbp = _sweep_reject_m1_bars(start_ist="2025-06-10 11:00:00")
+        bars_aud = _sweep_reject_m1_bars(start_ist="2025-06-10 12:00:00")
+
+        cfg = Config(strategy_mode="scalping", risk_per_trade_pct=1.0)
+        assert cfg.enable_breakeven is False
+
+        results, metrics, summaries = run_scalping_portfolio_backtest(
+            {"EURUSD": bars_eur, "GBPUSD": bars_gbp, "AUDUSD": bars_aud},
+            account_balance=10_000.0,
+            cfg=cfg,
+            print_log=False,
+        )
+        capsys.readouterr()
+
+        # Portfolio cap = 2 trades/day in time order (EURUSD then GBPUSD; 3rd AUDUSD skipped)
+        assert len(results) == 2
+        assert [r.order.symbol for r in results] == ["EURUSD", "GBPUSD"]
+        # Second trade entered after first closed -> compounded account_balance > 10_000
+        assert results[1].order.account_balance > 10_000.0
+        assert metrics.trade_count == 2
+        assert summaries["AUDUSD"][0] == 0

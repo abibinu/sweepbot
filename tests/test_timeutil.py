@@ -145,3 +145,8 @@ class TestBrokerEpochConversion:
 
         # Explicit UTC passes through unchanged
         assert broker_epoch_to_utc(eet_winter_sec, "UTC") == pd.Timestamp("2026-12-16 09:04:00", tz="UTC")
+
+        # US_EET (NY+7): Nov 1 2024 is between EU DST end (Oct 27) and US DST end (Nov 3) -> UTC+3
+        nov1_srv = int(pd.Timestamp("2024-11-01 15:30:00", tz="UTC").timestamp())
+        assert broker_epoch_to_utc(nov1_srv, "US_EET") == pd.Timestamp("2024-11-01 12:30:00", tz="UTC")
+        assert broker_epoch_to_utc(eet_winter_sec, "US_EET") == pd.Timestamp("2026-12-16 07:04:00", tz="UTC")

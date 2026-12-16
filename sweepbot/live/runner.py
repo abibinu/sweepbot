@@ -284,6 +284,18 @@ def _run_sweep_session(
             equity = 0.0
         return trade_date, "no-valid-symbols", 0, equity
 
+    if max_bars is None and hasattr(broker, "verify_server_clock"):
+        clock_res = broker.verify_server_clock()
+        if isinstance(clock_res, tuple) and len(clock_res) == 2 and clock_res[0] is False:
+            log.error("[CLOCK MISMATCH] Refusing sweep session on %s: %s", trade_date, clock_res[1])
+            if notifier.is_enabled:
+                notifier.notify_error("Server Clock Mismatch — Session Skipped", str(clock_res[1]))
+            try:
+                equity = broker.get_account_balance()
+            except Exception:
+                equity = 0.0
+            return trade_date, "clock-mismatch", 0, equity
+
     start_balance = broker.get_account_balance()
     kill_threshold = start_balance * (1.0 - cfg.daily_loss_kill_pct / 100.0)
     print_portfolio_dashboard(levels_map, cfg_map, start_balance, kill_threshold, trade_date)
@@ -457,6 +469,8 @@ def _run_sweep_session(
     except Exception:
         end_equity = start_balance
 
+    if hasattr(notifier, "flush"):
+        notifier.flush(timeout=2.0)
     return trade_date, end_reason, total_trades, end_equity
 
 
@@ -645,6 +659,7 @@ def _run_scalp_session(
         sym: replace(
             Config.for_symbol(sym),
             strategy_mode="scalping",
+            enable_breakeven=False,
             risk_per_trade_pct=cfg.risk_per_trade_pct,
             daily_loss_kill_pct=cfg.daily_loss_kill_pct,
             max_open_positions=cfg.max_open_positions,
@@ -665,6 +680,9 @@ def _run_scalp_session(
         )
         for sym in symbols
     }
+    assert not cfg.enable_breakeven, "enable_breakeven must be False in scalping mode"
+    for cfg_s in cfg_map.values():
+        assert not cfg_s.enable_breakeven, "enable_breakeven must be False in scalping mode"
 
     start_balance = broker.get_account_balance()
     kill_threshold = start_balance * (1.0 - cfg.daily_loss_kill_pct / 100.0)
@@ -702,6 +720,14 @@ def _run_scalp_session(
                     )
             except Exception as exc:
                 log.warning("[PRE-WARM] %s failed: %s", sym, exc)
+
+        if hasattr(broker, "verify_server_clock"):
+            clock_res = broker.verify_server_clock()
+            if isinstance(clock_res, tuple) and len(clock_res) == 2 and clock_res[0] is False:
+                log.error("[CLOCK MISMATCH] Refusing scalping session on %s: %s", trade_date, clock_res[1])
+                if notifier.is_enabled:
+                    notifier.notify_error("Server Clock Mismatch — Session Skipped", str(clock_res[1]))
+                return trade_date, "clock-mismatch", 0, start_balance
 
     bar_count = 0
     end_reason = "session-complete"
@@ -876,6 +902,8 @@ def _run_scalp_session(
     except Exception:
         end_equity = start_balance
 
+    if hasattr(notifier, "flush"):
+        notifier.flush(timeout=2.0)
     return trade_date, end_reason, total_trades, end_equity
 
 

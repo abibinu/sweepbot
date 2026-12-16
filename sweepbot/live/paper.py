@@ -198,9 +198,10 @@ class PaperBroker(BrokerBase):
             for p in positions
         ]
 
-    def get_m1_bars(self, symbol: str, count: int) -> pd.DataFrame:
+    def get_m1_bars(self, symbol: str, count: int, closed_only: bool = True) -> pd.DataFrame:
         if self._mt5 is None:
             raise RuntimeError("No MT5 module available")
+        from sweepbot.config import TZ_UTC
         from sweepbot.live.mt5 import resolve_mt5_symbol
         mt5 = self._mt5
         actual_sym = resolve_mt5_symbol(mt5, symbol)
@@ -208,12 +209,15 @@ class PaperBroker(BrokerBase):
         if rates is None:
             return pd.DataFrame()
         from sweepbot.data.timeutil import broker_epoch_series_to_utc
-        server_tz = getattr(self.cfg, "mt5_server_tz", None) or "Europe/Athens"
+        server_tz = getattr(self.cfg, "mt5_server_tz", None) or "US_EET"
         df = pd.DataFrame(rates)
         df["time"] = broker_epoch_series_to_utc(df["time"], server_tz)
         df = df.set_index("time").rename_axis("timestamp")
-        df = df[["open", "high", "low", "close", "tick_volume"]]
-        return df.sort_index()
+        df = df[["open", "high", "low", "close", "tick_volume"]].sort_index()
+        if closed_only:
+            cur_min_utc = pd.Timestamp.now(tz=TZ_UTC).floor("min")
+            df = df.loc[df.index < cur_min_utc]
+        return df
 
     # ── Paper-specific helpers ────────────────────────────────────────────────
 

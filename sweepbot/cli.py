@@ -138,63 +138,82 @@ def backtest(ctx, start, end, csv_path, balance, no_log, out_csv, risk_pct, symb
         from sweepbot.engine.reports import print_summary, print_trade_log, save_trade_csv
 
         console.print(f"[bold cyan]Running multi-pair portfolio backtest ({', '.join(symbols)}): {start} -> {end}[/bold cyan]")
-        all_portfolio_trades = []
-        symbol_summaries = {}
 
-        for sym in symbols:
-            overrides = {"early_entries_only": early_only, "strategy_mode": strategy}
-            if strategy == "scalping":
-                overrides["enable_breakeven"] = False
-            if risk_pct is not None:
-                overrides["risk_per_trade_pct"] = risk_pct
-            cfg_sym = Config(symbol=sym, **overrides)
-            console.print(f"Loading data for {sym}...")
-            try:
-                m1_sym = load_m1(start, end, cfg=cfg_sym)
-            except Exception as e:
-                console.print(f"[red]Failed to load data for {sym}: {e}[/red]")
-                sys.exit(1)
-
-            trades_sym, metrics_sym = run_backtest(
-                m1_sym,
-                account_balance=balance,
-                cfg=cfg_sym,
-                print_log=False,
-                title=f"{sym} Backtest",
-            )
-            all_portfolio_trades.extend(trades_sym)
-            symbol_summaries[sym] = (len(trades_sym), metrics_sym.total_net_r, metrics_sym.win_rate)
-
-        all_portfolio_trades.sort(key=lambda t: t.entry_time)
         if strategy == "scalping":
-            from sweepbot.engine.scalping import apply_portfolio_daily_cap
-            all_portfolio_trades = apply_portfolio_daily_cap(
-                all_portfolio_trades, CFG.scalp_max_portfolio_trades_per_day
-            )
+            from sweepbot.engine.scalping import run_scalping_portfolio_backtest
+            data_by_symbol = {}
+            base_overrides = {"early_entries_only": early_only, "strategy_mode": "scalping", "enable_breakeven": False}
+            if risk_pct is not None:
+                base_overrides["risk_per_trade_pct"] = risk_pct
+            cfg_port = Config(symbol=symbols[0], **base_overrides)
+            assert not cfg_port.enable_breakeven, "enable_breakeven must be False in scalping mode"
             for sym in symbols:
-                sym_tr = [t for t in all_portfolio_trades if getattr(t.order, "symbol", sym) == sym]
-                sym_m = compute_metrics(sym_tr)
-                symbol_summaries[sym] = (len(sym_tr), sym_m.total_net_r, sym_m.win_rate)
-        metrics = compute_metrics(all_portfolio_trades)
+                cfg_sym = Config(symbol=sym, **base_overrides)
+                console.print(f"Loading data for {sym}...")
+                try:
+                    data_by_symbol[sym] = load_m1(start, end, cfg=cfg_sym)
+                except Exception as e:
+                    console.print(f"[red]Failed to load data for {sym}: {e}[/red]")
+                    sys.exit(1)
 
-        if not no_log:
-            print_trade_log(all_portfolio_trades)
+            all_portfolio_trades, metrics, symbol_summaries = run_scalping_portfolio_backtest(
+                data_by_symbol,
+                account_balance=balance,
+                cfg=cfg_port,
+                print_log=not no_log,
+                save_csv=out_csv,
+                title=f"Portfolio ({', '.join(symbols)}) {start} -> {end}",
+            )
+            console.print("\n[bold]Symbol Breakdown:[/bold]")
+            for sym, (cnt, net_r, wr) in symbol_summaries.items():
+                console.print(f"  • {sym}: {cnt} trades | WR: {wr:.1%} | Net: {net_r:+.2f}R")
+        else:
+            all_portfolio_trades = []
+            symbol_summaries = {}
 
-        print_summary(metrics, title=f"Portfolio ({', '.join(symbols)}) {start} -> {end}")
+            for sym in symbols:
+                overrides = {"early_entries_only": early_only, "strategy_mode": strategy}
+                if risk_pct is not None:
+                    overrides["risk_per_trade_pct"] = risk_pct
+                cfg_sym = Config(symbol=sym, **overrides)
+                console.print(f"Loading data for {sym}...")
+                try:
+                    m1_sym = load_m1(start, end, cfg=cfg_sym)
+                except Exception as e:
+                    console.print(f"[red]Failed to load data for {sym}: {e}[/red]")
+                    sys.exit(1)
 
-        console.print("\n[bold]Symbol Breakdown:[/bold]")
-        for sym, (cnt, net_r, wr) in symbol_summaries.items():
-            console.print(f"  • {sym}: {cnt} trades | WR: {wr:.1%} | Net: {net_r:+.2f}R")
+                trades_sym, metrics_sym = run_backtest(
+                    m1_sym,
+                    account_balance=balance,
+                    cfg=cfg_sym,
+                    print_log=False,
+                    title=f"{sym} Backtest",
+                )
+                all_portfolio_trades.extend(trades_sym)
+                symbol_summaries[sym] = (len(trades_sym), metrics_sym.total_net_r, metrics_sym.win_rate)
 
-        if out_csv:
-            save_trade_csv(all_portfolio_trades, out_csv)
+            all_portfolio_trades.sort(key=lambda t: t.entry_time)
+            metrics = compute_metrics(all_portfolio_trades)
+
+            if not no_log:
+                print_trade_log(all_portfolio_trades)
+
+            print_summary(metrics, title=f"Portfolio ({', '.join(symbols)}) {start} -> {end}")
+
+            console.print("\n[bold]Symbol Breakdown:[/bold]")
+            for sym, (cnt, net_r, wr) in symbol_summaries.items():
+                console.print(f"  • {sym}: {cnt} trades | WR: {wr:.1%} | Net: {net_r:+.2f}R")
+
+            if out_csv:
+                save_trade_csv(all_portfolio_trades, out_csv)
 
     # SDD Section 8 acceptance criteria check
     console.print("\n[bold]Validation Protocol (SDD Section 8):[/bold]")
     checks = {
         f"Trades > 60": (metrics.trade_count > 60, f"{metrics.trade_count}"),
         f"Net avg R > 0": (metrics.avg_net_r > 0, f"{metrics.avg_net_r:+.4f}"),
-        f"CI lower > -inf (any positive signal)": (metrics.ci_lower > -1.0, f"{metrics.ci_lower:+.3f}"),
+        f"CI lower > 0": (metrics.ci_lower > 0.0, f"{metrics.ci_lower:+.3f}"),
     }
     all_pass = True
     for check, (passed, val) in checks.items():
@@ -319,6 +338,8 @@ def live(ctx, mode, strategy, dry_run, symbol, early_only, risk_pct, max_positio
     if mt5_path is not None:
         overrides["mt5_path"] = mt5_path
     cfg = dataclasses.replace(CFG, **overrides)
+    if strategy == "scalping":
+        assert not cfg.enable_breakeven, "enable_breakeven must be False in scalping mode"
 
     notifier = TelegramNotifier(
         bot_token=getattr(cfg, "telegram_bot_token", None),

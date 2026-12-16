@@ -166,6 +166,8 @@ class Config:
     def __post_init__(self) -> None:
         if self.strategy_mode not in {"sweep", "scalping"}:
             raise ValueError("strategy_mode must be 'sweep' or 'scalping'")
+        if self.strategy_mode == "scalping":
+            object.__setattr__(self, "enable_breakeven", False)
         profile = SYMBOL_PROFILES.get(self.symbol.upper(), SYMBOL_PROFILES["EURUSD"])
         if self.sweep_min_pips is None:
             object.__setattr__(self, "sweep_min_pips", profile["sweep_min_pips"])
@@ -213,8 +215,18 @@ class Config:
                 object.__setattr__(self, "mt5_path", str(mt5_p))
 
         if self.mt5_server_tz is None:
-            srv_tz = os.environ.get("MT5_SERVER_TZ") or local_cfg.get("mt5_server_tz") or "Europe/Athens"
+            srv_tz = os.environ.get("MT5_SERVER_TZ") or local_cfg.get("mt5_server_tz") or "US_EET"
             object.__setattr__(self, "mt5_server_tz", str(srv_tz))
+
+        if self.mt5_deviation is None:
+            raw_dev = os.environ.get("MT5_DEVIATION") or local_cfg.get("mt5_deviation")
+            if raw_dev not in (None, ""):
+                try:
+                    object.__setattr__(self, "mt5_deviation", int(raw_dev))
+                except (TypeError, ValueError):
+                    object.__setattr__(self, "mt5_deviation", 5)
+            else:
+                object.__setattr__(self, "mt5_deviation", 5)
 
     @classmethod
     def for_symbol(cls, symbol: str, **overrides) -> "Config":
@@ -247,7 +259,9 @@ class Config:
     mt5_password: str | None = None
     mt5_server: str | None = None
     mt5_path: Optional[str] = None     # Optional terminal64.exe path on Windows VM
-    mt5_server_tz: Optional[str] = None  # Broker server TZ (Vantage MT5 uses Europe/Athens EET/EEST)
+    mt5_server_tz: Optional[str] = None  # Broker server TZ (US_EET / NY+7 matches Vantage 17:00 NY rollover)
+    mt5_deviation: Optional[int] = None  # Max slippage in broker points (default 5 = 0.5 pips)
+    max_entry_slippage_r: float = 0.10   # Skip entry if live fill quote drifts > 0.10R from planned entry
 
     # ── Telegram notifications ───────────────────────────────────────────────
     telegram_bot_token: Optional[str] = None
