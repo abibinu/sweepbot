@@ -130,10 +130,10 @@ class Config:
     # ── M5 London sweep-and-reject scalping profile ────────────────────────────
     scalp_tf_minutes: int = 5
     scalp_lookback_bars: int = 36
-    scalp_sweep_min_pips: float = 1.5
+    scalp_sweep_min_pips: float = 2.5
     scalp_stop_buffer_pips: float = 1.0
-    scalp_min_stop_pips: float = 7.0
-    scalp_max_stop_pips: float = 20.0
+    scalp_min_stop_pips: float = 11.0
+    scalp_max_stop_pips: float = 25.0
     scalp_target_r: float = 2.5
     scalp_max_holding_minutes: int = 180
     scalp_max_trades_per_day: int = 2
@@ -141,7 +141,7 @@ class Config:
     scalp_session_start_h: int = 12
     scalp_session_start_m: int = 30
     scalp_end_at_ny_open: bool = True
-    scalp_min_rejection_ratio: float = 0.0
+    scalp_min_rejection_ratio: float = 0.5
 
     # ── Strategy fine-tuning (SDD Section 8 refinement) ──────────────────────
     # Require rejection candle to close in trade direction (bullish for LONG, bearish for SHORT)
@@ -177,6 +177,9 @@ class Config:
             object.__setattr__(self, "max_stop_pips", profile["max_stop_pips"])
         if self.excluded_levels is None:
             object.__setattr__(self, "excluded_levels", profile["excluded_levels"])
+
+        if self.max_entry_slippage_r is None:
+            object.__setattr__(self, "max_entry_slippage_r", 0.10)
 
         import os
         local_cfg = load_local_config()
@@ -236,6 +239,23 @@ class Config:
         profile.update(overrides)
         return cls(**profile)
 
+    def with_symbol_profile(self, symbol: str) -> "Config":
+        """
+        Return a copy of *self* with SYMBOL_PROFILES applied for *symbol*,
+        preserving all cost, risk, prop-limit, and MT5 execution overrides.
+        """
+        from dataclasses import replace
+        sym = symbol.upper()
+        profile = SYMBOL_PROFILES.get(sym, SYMBOL_PROFILES["EURUSD"])
+        return replace(
+            self,
+            symbol=sym,
+            sweep_min_pips=profile["sweep_min_pips"],
+            min_stop_pips=profile["min_stop_pips"],
+            max_stop_pips=profile["max_stop_pips"],
+            excluded_levels=profile["excluded_levels"],
+        )
+
     # ── Risk ─────────────────────────────────────────────────────────────────
     risk_per_trade_pct: float = 1.0
 
@@ -246,6 +266,9 @@ class Config:
     # ── Daily safety limits ───────────────────────────────────────────────────
     daily_loss_kill_pct: float = 1.5  # Hard kill at -1.5% daily loss
     max_open_positions: int = 3       # Max concurrent open positions in portfolio
+    max_spread_pips: float = 1.5      # Reject live entries when spread exceeds this
+    prop_max_drawdown_pct: Optional[float] = None  # Optional peak-to-trough equity halt
+    max_consecutive_losses: int = 0   # Optional consecutive-loss daily halt (0 = off)
 
     # ── Data cache directory (relative to project root) ──────────────────────
     data_dir: str = "data/cache"

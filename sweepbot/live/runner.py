@@ -25,7 +25,7 @@ import pandas as pd
 from rich.console import Console
 from rich.table import Table
 
-from sweepbot.config import CFG, Config, TZ_IST
+from sweepbot.config import CFG, Config, TZ_IST, TZ_UTC
 from sweepbot.data.resample import resample_m1_to_m15
 from sweepbot.data.timeutil import get_session_times, trading_day_label
 from sweepbot.levels import DayLevels, compute_levels
@@ -172,6 +172,80 @@ def _ensure_broker_connected(
     return True
 
 
+def _get_live_order_quote(
+    broker: BrokerBase,
+    sym: str,
+    order_cfg: Config,
+) -> Optional[tuple[float, Config]]:
+    """
+    Fetch live bid/ask, enforce symmetric max_spread_pips, and return
+    (bid, adjusted_order_cfg) using the actual real-time spread.
+    """
+    from dataclasses import replace
+
+    bid = broker.get_current_bid(sym)
+    try:
+        ask = broker.get_ask(sym)
+    except Exception:
+        ask = None
+
+    if isinstance(bid, (int, float)) and isinstance(ask, (int, float)) and order_cfg.pip > 0:
+        live_spread_pips = max(0.0, (float(ask) - float(bid)) / order_cfg.pip)
+        max_sp = getattr(order_cfg, "max_spread_pips", 1.5)
+        if live_spread_pips > max_sp:
+            log.warning(
+                "[SPREAD GUARD] Skipping %s: live spread %.2fp > max %.2fp",
+                sym, live_spread_pips, max_sp,
+            )
+            return None
+        return float(bid), replace(order_cfg, spread_pips=live_spread_pips)
+
+    return float(bid), order_cfg
+
+
+def _restore_daily_safety_state(
+    broker: BrokerBase,
+    trade_date: dt.date,
+    symbols: list[str],
+    cfg: Config,
+    start_balance: float,
+    trades_today: dict[str, int],
+) -> tuple[float, int]:
+    """Restore today's trade counts, pre-loss balance, and consecutive losses on restart."""
+    if not hasattr(broker, "get_today_trade_summary"):
+        return start_balance, 0
+    day_start_ist = pd.Timestamp(trade_date, tz=TZ_IST) + pd.Timedelta(
+        hours=cfg.day_roll_h, minutes=cfg.day_roll_m
+    )
+    hist = broker.get_today_trade_summary(day_start_ist.tz_convert(TZ_UTC), symbols=symbols)
+    if not isinstance(hist, dict) or "trades_by_symbol" not in hist:
+        return start_balance, 0
+    for sym in symbols:
+        trades_today[sym] = int(hist["trades_by_symbol"].get(sym, 0))
+    restored_bal = hist.get("day_start_balance") or 0.0
+    effective_start = float(restored_bal) if isinstance(restored_bal, (int, float)) and restored_bal > 0 else start_balance
+    consec_losses = int(hist.get("consecutive_losses", 0) or 0)
+    if hist.get("total_trades", 0) > 0:
+        log.warning(
+            "[RESTART RECOVERY] Today's trades=%s | day_start_balance=$%.2f | consec_losses=%d",
+            trades_today, effective_start, consec_losses,
+        )
+    return effective_start, consec_losses
+
+
+def _prop_drawdown_breached(
+    cur_balance: float,
+    peak_equity: float,
+    cfg: Config,
+) -> bool:
+    """Return True if optional prop_max_drawdown_pct peak-to-trough limit is breached."""
+    limit = getattr(cfg, "prop_max_drawdown_pct", None)
+    if limit is None or peak_equity <= 0:
+        return False
+    dd_pct = (peak_equity - cur_balance) / peak_equity * 100.0
+    return dd_pct >= float(limit)
+
+
 def print_portfolio_dashboard(
     levels_map: dict[str, DayLevels],
     cfg_map: dict[str, Config],
@@ -249,13 +323,7 @@ def _run_sweep_session(
     trades_today: dict[str, int] = {}
 
     for sym in symbol_list:
-        cfg_s = Config.for_symbol(
-            sym,
-            early_entries_only=cfg.early_entries_only,
-            risk_per_trade_pct=cfg.risk_per_trade_pct,
-            daily_loss_kill_pct=cfg.daily_loss_kill_pct,
-            max_open_positions=cfg.max_open_positions,
-        )
+        cfg_s = cfg.with_symbol_profile(sym)
         cfg_map[sym] = cfg_s
         trades_today[sym] = 0
 
@@ -297,7 +365,13 @@ def _run_sweep_session(
             return trade_date, "clock-mismatch", 0, equity
 
     start_balance = broker.get_account_balance()
+    consec_losses = 0
+    if max_bars is None:
+        start_balance, consec_losses = _restore_daily_safety_state(
+            broker, trade_date, symbol_list, cfg, start_balance, trades_today
+        )
     kill_threshold = start_balance * (1.0 - cfg.daily_loss_kill_pct / 100.0)
+    peak_equity = start_balance
     print_portfolio_dashboard(levels_map, cfg_map, start_balance, kill_threshold, trade_date)
 
     if notifier.is_enabled:
@@ -327,6 +401,21 @@ def _run_sweep_session(
             break
 
         current_balance = broker.get_account_balance()
+        peak_equity = max(peak_equity, current_balance)
+        if _prop_drawdown_breached(current_balance, peak_equity, cfg):
+            log.error(
+                "[PROP DRAWDOWN GUARD] Equity %.2f breached %.2f%% limit from peak %.2f — closing positions.",
+                current_balance, cfg.prop_max_drawdown_pct, peak_equity,
+            )
+            if notifier.is_enabled:
+                notifier.notify_kill_switch(current_balance, peak_equity * (1.0 - float(cfg.prop_max_drawdown_pct) / 100.0))
+            _close_all_open(broker, session_tickets, reason="prop-drawdown-halt")
+            end_reason = "prop-drawdown-halt"
+            break
+        if cfg.max_consecutive_losses > 0 and consec_losses >= cfg.max_consecutive_losses:
+            log.warning("[CONSECUTIVE LOSS HALT] %d consecutive losses reached; halting session.", consec_losses)
+            end_reason = "consecutive-loss-halt"
+            break
         if current_balance <= kill_threshold:
             log.error(
                 "[KILL SWITCH] Daily loss limit triggered: balance %.2f <= %.2f (-%.2f%%). STOPPING.",
@@ -432,13 +521,16 @@ def _run_sweep_session(
                     continue
 
                 try:
-                    bid = broker.get_current_bid(sym)
+                    q = _get_live_order_quote(broker, sym, cfg_s)
                 except Exception as e:
-                    log.error("Failed to get bid for %s: %s", sym, e)
+                    log.error("Failed to get quote for %s: %s", sym, e)
                     continue
+                if q is None:
+                    continue
+                bid, live_cfg = q
 
                 balance = broker.get_account_balance()
-                order = build_order(signal, bid, balance, cfg_s)
+                order = build_order(signal, bid, balance, live_cfg)
 
                 if order is None:
                     log.info("Signal on %s skipped — risk_pips out of bounds", sym)
@@ -657,26 +749,9 @@ def _run_scalp_session(
 
     cfg_map = {
         sym: replace(
-            Config.for_symbol(sym),
+            cfg.with_symbol_profile(sym),
             strategy_mode="scalping",
             enable_breakeven=False,
-            risk_per_trade_pct=cfg.risk_per_trade_pct,
-            daily_loss_kill_pct=cfg.daily_loss_kill_pct,
-            max_open_positions=cfg.max_open_positions,
-            scalp_tf_minutes=cfg.scalp_tf_minutes,
-            scalp_lookback_bars=cfg.scalp_lookback_bars,
-            scalp_sweep_min_pips=cfg.scalp_sweep_min_pips,
-            scalp_stop_buffer_pips=cfg.scalp_stop_buffer_pips,
-            scalp_min_stop_pips=cfg.scalp_min_stop_pips,
-            scalp_max_stop_pips=cfg.scalp_max_stop_pips,
-            scalp_target_r=cfg.scalp_target_r,
-            scalp_max_holding_minutes=cfg.scalp_max_holding_minutes,
-            scalp_max_trades_per_day=cfg.scalp_max_trades_per_day,
-            scalp_max_portfolio_trades_per_day=cfg.scalp_max_portfolio_trades_per_day,
-            scalp_session_start_h=cfg.scalp_session_start_h,
-            scalp_session_start_m=cfg.scalp_session_start_m,
-            scalp_end_at_ny_open=cfg.scalp_end_at_ny_open,
-            scalp_min_rejection_ratio=cfg.scalp_min_rejection_ratio,
         )
         for sym in symbols
     }
@@ -685,8 +760,14 @@ def _run_scalp_session(
         assert not cfg_s.enable_breakeven, "enable_breakeven must be False in scalping mode"
 
     start_balance = broker.get_account_balance()
-    kill_threshold = start_balance * (1.0 - cfg.daily_loss_kill_pct / 100.0)
     trades_today = {sym: 0 for sym in symbols}
+    consec_losses = 0
+    if max_bars is None:
+        start_balance, consec_losses = _restore_daily_safety_state(
+            broker, trade_date, symbols, cfg, start_balance, trades_today
+        )
+    kill_threshold = start_balance * (1.0 - cfg.daily_loss_kill_pct / 100.0)
+    peak_equity = start_balance
     last_seen: dict[str, pd.Timestamp] = {}
     session_tickets: set[str] = set()
 
@@ -740,12 +821,30 @@ def _run_scalp_session(
             end_reason = "time-exit"
             break
         cur_balance = broker.get_account_balance()
+        peak_equity = max(peak_equity, cur_balance)
+        if _prop_drawdown_breached(cur_balance, peak_equity, cfg):
+            log.error(
+                "[PROP DRAWDOWN GUARD] Equity %.2f breached %.2f%% limit from peak %.2f — closing positions.",
+                cur_balance, cfg.prop_max_drawdown_pct, peak_equity,
+            )
+            if notifier.is_enabled:
+                notifier.notify_kill_switch(cur_balance, peak_equity * (1.0 - float(cfg.prop_max_drawdown_pct) / 100.0))
+            _close_scalp_positions(broker, session_tickets)
+            end_reason = "prop-drawdown-halt"
+            break
         if cur_balance <= kill_threshold:
             log.error("Scalping daily loss kill switch triggered.")
             if notifier.is_enabled:
                 notifier.notify_kill_switch(cur_balance, kill_threshold)
             _close_scalp_positions(broker, session_tickets)
             end_reason = "kill-switch"
+            break
+        if cfg.max_consecutive_losses > 0 and consec_losses >= cfg.max_consecutive_losses:
+            log.warning(
+                "[CONSECUTIVE LOSS HALT] %d consecutive losses reached; standing by for next session.",
+                consec_losses,
+            )
+            end_reason = "consecutive-loss-halt"
             break
 
         if hasattr(broker, "check_sl_tp"):
@@ -866,11 +965,13 @@ def _run_scalp_session(
                 continue
 
             try:
-                bid = broker.get_current_bid(sym)
+                q = _get_live_order_quote(broker, sym, scalping_execution_config(cfg_s))
             except Exception as exc:
-                log.error("Failed to get bid for %s: %s", sym, exc)
+                log.error("Failed to get quote for %s: %s", sym, exc)
                 continue
-            order_cfg = scalping_execution_config(cfg_s)
+            if q is None:
+                continue
+            bid, order_cfg = q
             order = build_order(signal, bid, broker.get_account_balance(), order_cfg)
             if order is None:
                 log.info("Scalp signal on %s skipped because stop distance is outside bounds.", sym)

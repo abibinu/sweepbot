@@ -1064,3 +1064,91 @@ class TestContinuousDaemonAndMT5Resilience:
         assert len(payloads) == 2
         assert "ONLINE" in payloads[0]
         assert "TERMINATED" in payloads[1]
+
+    def test_spread_guard_and_live_spread_symmetry(self):
+        from dataclasses import replace
+        from sweepbot.live.runner import _get_live_order_quote
+
+        cfg = replace(CFG, strategy_mode="scalping", max_spread_pips=1.2)
+        broker = MagicMock()
+        # Wide 2.0-pip spread on EURUSD (> 1.2p max) -> blocked
+        broker.get_current_bid.return_value = 1.09000
+        broker.get_ask.return_value = 1.09020
+        assert _get_live_order_quote(broker, "EURUSD", cfg) is None
+
+        # Normal 0.6-pip spread -> allowed, adjusted spread_pips == 0.6
+        broker.get_ask.return_value = 1.09006
+        quote = _get_live_order_quote(broker, "EURUSD", cfg)
+        assert quote is not None
+        bid, adj_cfg = quote
+        assert bid == pytest.approx(1.09000)
+        assert adj_cfg.spread_pips == pytest.approx(0.6)
+
+    def test_mt5_today_trade_summary_restores_caps_and_day_start_balance(self, monkeypatch):
+        from dataclasses import replace
+        from sweepbot.live import runner
+
+        cfg_utc = replace(CFG, strategy_mode="scalping", mt5_server_tz="UTC", max_consecutive_losses=2)
+        day_start = pd.Timestamp("2026-12-16 02:30:00", tz=TZ_IST).tz_convert("UTC")
+        t_in1 = int(pd.Timestamp("2026-12-16 07:10:00", tz="UTC").timestamp())
+        t_out1 = int(pd.Timestamp("2026-12-16 07:40:00", tz="UTC").timestamp())
+        t_in2 = int(pd.Timestamp("2026-12-16 08:10:00", tz="UTC").timestamp())
+        t_out2 = int(pd.Timestamp("2026-12-16 08:40:00", tz="UTC").timestamp())
+
+        # Two losing SweepBot deals today totaling -$180, plus an unrelated manual trade (magic=0)
+        deals = [
+            MagicMock(position_id=1, magic=MT5Broker.MAGIC, time=t_in1, symbol="GBPUSD+", profit=0.0, swap=0.0, commission=-3.0),
+            MagicMock(position_id=1, magic=0, time=t_out1, symbol="GBPUSD+", profit=-97.0, swap=0.0, commission=0.0),
+            MagicMock(position_id=2, magic=MT5Broker.MAGIC, time=t_in2, symbol="USDJPY+", profit=0.0, swap=0.0, commission=-3.0),
+            MagicMock(position_id=2, magic=0, time=t_out2, symbol="USDJPY+", profit=-77.0, swap=0.0, commission=0.0),
+            MagicMock(position_id=9, magic=0, time=t_in1, symbol="EURUSD+", profit=500.0, swap=0.0, commission=0.0),
+        ]
+
+        mock_mt5 = MagicMock()
+        mock_mt5.history_deals_get.return_value = deals
+        mock_mt5.account_info.return_value = MagicMock(balance=9820.0)
+
+        broker = MT5Broker(cfg=cfg_utc)
+        broker._mt5 = mock_mt5
+        broker._connected = True
+
+        summary = broker.get_today_trade_summary(day_start, symbols=["EURUSD", "GBPUSD", "USDJPY"])
+        assert summary["trades_by_symbol"] == {"EURUSD": 0, "GBPUSD": 1, "USDJPY": 1}
+        assert summary["total_trades"] == 2
+        assert summary["realized_pnl"] == pytest.approx(-180.0)
+        assert summary["day_start_balance"] == pytest.approx(10_000.0)
+        assert summary["consecutive_losses"] == 2
+
+        # Verify _run_scalp_session restores day_start_balance=$10,000 -> triggers restored kill-switch ($9,820 <= $9,850)
+        monkeypatch.setattr(runner, "_now_ist", lambda: pd.Timestamp("2026-12-16 14:30:00", tz=TZ_IST))
+        monkeypatch.setattr(broker, "get_account_balance", lambda: 9820.0)
+        monkeypatch.setattr(broker, "get_m1_bars", lambda *a, **kw: pd.DataFrame())
+        monkeypatch.setattr(broker, "verify_server_clock", lambda: (True, "ok"))
+
+        _, reason_kill, trades_cnt, _ = runner._run_scalp_session(
+            broker=broker,
+            symbols=["EURUSD", "GBPUSD", "USDJPY"],
+            cfg=replace(cfg_utc, telegram_bot_token="", telegram_chat_id=""),
+            dry_run=False,
+            poll_interval_sec=0.01,
+            wait_for_arm=False,
+            max_bars=None,
+            skip_bar_wait=True,
+            notifier=MagicMock(is_enabled=False),
+        )
+        assert reason_kill == "kill-switch"
+        assert trades_cnt == 2
+
+        # With wider daily kill limit, consecutive_losses=2 still halts cleanly
+        _, reason_consec, _, _ = runner._run_scalp_session(
+            broker=broker,
+            symbols=["EURUSD", "GBPUSD", "USDJPY"],
+            cfg=replace(cfg_utc, daily_loss_kill_pct=5.0, telegram_bot_token="", telegram_chat_id=""),
+            dry_run=False,
+            poll_interval_sec=0.01,
+            wait_for_arm=False,
+            max_bars=None,
+            skip_bar_wait=True,
+            notifier=MagicMock(is_enabled=False),
+        )
+        assert reason_consec == "consecutive-loss-halt"

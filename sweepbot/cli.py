@@ -81,12 +81,16 @@ def main(ctx: click.Context, verbose: bool) -> None:
 @click.option("--out-csv", default=None, help="Export trade log to this CSV file")
 @click.option("--risk-pct", default=None, type=float,
               help="Override risk_per_trade_pct (e.g. 0.5)")
+@click.option("--spread", "spread_pips", default=None, type=float,
+              help="Override spread_pips for cost simulation (default: 0.2)")
+@click.option("--commission", "commission_usd", default=None, type=float,
+              help="Override commission_usd_per_lot round-turn (e.g. 6.0 for Raw ECN)")
 @click.option("--symbol", default="EURUSD", show_default=True, help="Forex symbol (e.g. EURUSD, GBPUSD, USDJPY)")
 @click.option("--strategy", type=click.Choice(["sweep", "scalping"]), default="sweep",
               show_default=True, help="Strategy profile")
 @click.option("--early-only/--all-window", "early_only", default=True, help="Restrict entries before 19:00 IST / 09:30 NY cash open")
 @click.pass_context
-def backtest(ctx, start, end, csv_path, balance, no_log, out_csv, risk_pct, symbol, strategy, early_only):
+def backtest(ctx, start, end, csv_path, balance, no_log, out_csv, risk_pct, spread_pips, commission_usd, symbol, strategy, early_only):
     """Run a backtest over historical M1 data."""
     import dataclasses
     from sweepbot.config import CFG, Config
@@ -105,6 +109,10 @@ def backtest(ctx, start, end, csv_path, balance, no_log, out_csv, risk_pct, symb
         if risk_pct is not None:
             overrides["risk_per_trade_pct"] = risk_pct
             console.print(f"[yellow][!] risk_per_trade_pct overridden to {risk_pct}%[/yellow]")
+        if spread_pips is not None:
+            overrides["spread_pips"] = spread_pips
+        if commission_usd is not None:
+            overrides["commission_usd_per_lot"] = commission_usd
 
         cfg = Config(symbol=sym, **overrides)
         console.print(f"[bold cyan]Running backtest ({sym}): {start} -> {end}[/bold cyan]")
@@ -145,6 +153,10 @@ def backtest(ctx, start, end, csv_path, balance, no_log, out_csv, risk_pct, symb
             base_overrides = {"early_entries_only": early_only, "strategy_mode": "scalping", "enable_breakeven": False}
             if risk_pct is not None:
                 base_overrides["risk_per_trade_pct"] = risk_pct
+            if spread_pips is not None:
+                base_overrides["spread_pips"] = spread_pips
+            if commission_usd is not None:
+                base_overrides["commission_usd_per_lot"] = commission_usd
             cfg_port = Config(symbol=symbols[0], **base_overrides)
             assert not cfg_port.enable_breakeven, "enable_breakeven must be False in scalping mode"
             for sym in symbols:
@@ -175,6 +187,10 @@ def backtest(ctx, start, end, csv_path, balance, no_log, out_csv, risk_pct, symb
                 overrides = {"early_entries_only": early_only, "strategy_mode": strategy}
                 if risk_pct is not None:
                     overrides["risk_per_trade_pct"] = risk_pct
+                if spread_pips is not None:
+                    overrides["spread_pips"] = spread_pips
+                if commission_usd is not None:
+                    overrides["commission_usd_per_lot"] = commission_usd
                 cfg_sym = Config(symbol=sym, **overrides)
                 console.print(f"Loading data for {sym}...")
                 try:
@@ -291,6 +307,10 @@ def verify_tz(ctx, csv_path):
               help="Risk per trade as % equity (default: 1.0%)")
 @click.option("--max-positions", default=None, type=int,
               help="Max concurrent open positions across portfolio (default: 3)")
+@click.option("--max-spread", default=None, type=float,
+              help="Max live spread in pips allowed for entries (default: 1.5)")
+@click.option("--commission", "commission_usd", default=None, type=float,
+              help="Commission USD per standard lot round-turn (e.g. 6.0)")
 @click.option("--skip-wait", is_flag=True, default=False,
               help="Skip waiting for the strategy's initial session start time")
 @click.option("--once", is_flag=True, default=False,
@@ -298,11 +318,11 @@ def verify_tz(ctx, csv_path):
 @click.option("--tg-token", default=None, help="Telegram bot token")
 @click.option("--tg-chat-id", default=None, help="Telegram chat ID")
 @click.option("--login", default=None, type=int, help="MT5 account login")
-@click.option("--password", default=None, help="MT5 account password")
+@click.option("--password", default=None, help="MT5 account password (prefer MT5_PASSWORD env or config.json)")
 @click.option("--server", default=None, help="MT5 broker server")
 @click.option("--mt5-path", default=None, help="Path to MT5 terminal64.exe")
 @click.pass_context
-def live(ctx, mode, strategy, dry_run, symbol, early_only, risk_pct, max_positions, skip_wait, once, tg_token, tg_chat_id, login, password, server, mt5_path):
+def live(ctx, mode, strategy, dry_run, symbol, early_only, risk_pct, max_positions, max_spread, commission_usd, skip_wait, once, tg_token, tg_chat_id, login, password, server, mt5_path):
     """Run the live / paper trading session continuously (or single-session with --once)."""
     import dataclasses
     import os
@@ -323,6 +343,10 @@ def live(ctx, mode, strategy, dry_run, symbol, early_only, risk_pct, max_positio
         overrides["risk_per_trade_pct"] = risk_pct
     if max_positions is not None:
         overrides["max_open_positions"] = max_positions
+    if max_spread is not None:
+        overrides["max_spread_pips"] = max_spread
+    if commission_usd is not None:
+        overrides["commission_usd_per_lot"] = commission_usd
     token = tg_token or os.environ.get("TELEGRAM_BOT_TOKEN")
     chat = tg_chat_id or os.environ.get("TELEGRAM_CHAT_ID")
     if token:
@@ -332,6 +356,7 @@ def live(ctx, mode, strategy, dry_run, symbol, early_only, risk_pct, max_positio
     if login is not None:
         overrides["mt5_login"] = login
     if password is not None:
+        console.print("[yellow][!] Passing --password on CLI exposes it in process lists; prefer MT5_PASSWORD env var or config.json.[/yellow]")
         overrides["mt5_password"] = password
     if server is not None:
         overrides["mt5_server"] = server

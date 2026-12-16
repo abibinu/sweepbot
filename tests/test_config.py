@@ -112,3 +112,27 @@ class TestConfigCredentialLoading:
         assert cfg_env.mt5_server == "Env-Server"
         assert cfg_env.mt5_password == "explicit_pw"
         assert cfg_env.mt5_deviation == 8
+
+    def test_with_symbol_profile_preserves_cost_and_prop_overrides(self):
+        cfg = Config(
+            strategy_mode="scalping",
+            spread_pips=0.9,
+            commission_usd_per_lot=6.5,
+            max_spread_pips=1.2,
+            prop_max_drawdown_pct=8.0,
+            max_consecutive_losses=3,
+            mt5_deviation=4,
+            risk_per_trade_pct=0.5,
+        )
+        gbp_cfg = cfg.with_symbol_profile("GBPUSD")
+        assert gbp_cfg.symbol == "GBPUSD"
+        assert gbp_cfg.min_stop_pips == 8.0
+        assert gbp_cfg.excluded_levels == ("LonL", "LonH")
+        assert gbp_cfg.spread_pips == 0.9
+        assert gbp_cfg.commission_usd_per_lot == 6.5
+        assert gbp_cfg.max_spread_pips == 1.2
+        assert gbp_cfg.prop_max_drawdown_pct == 8.0
+        assert gbp_cfg.max_consecutive_losses == 3
+        assert gbp_cfg.mt5_deviation == 4
+        assert gbp_cfg.risk_per_trade_pct == 0.5
+        assert gbp_cfg.enable_breakeven is False

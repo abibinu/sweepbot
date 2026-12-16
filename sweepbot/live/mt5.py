@@ -671,6 +671,109 @@ class MT5Broker(BrokerBase):
             df = df.loc[df.index < current_min_utc]
         return df
 
+    def get_today_trade_summary(
+        self,
+        day_start_utc: pd.Timestamp,
+        symbols: Optional[list[str]] = None,
+    ) -> dict:
+        """
+        Reconstruct today's SweepBot trade count, realized PnL, consecutive losses,
+        and pre-loss day_start_balance from MT5 history + open positions (MAGIC-filtered).
+        """
+        self._require_connection()
+        mt5 = self._mt5
+        server_tz = getattr(self.cfg, "mt5_server_tz", None) or "US_EET"
+        base_symbols = [s.strip().upper() for s in (symbols or [self.cfg.symbol])]
+
+        def _to_base_sym(raw_sym: str) -> str:
+            u = raw_sym.strip().upper()
+            for b in base_symbols:
+                if u == b or u.startswith(b):
+                    return b
+            return u
+
+        from_dt = day_start_utc.to_pydatetime() - dt.timedelta(days=1)
+        to_dt = dt.datetime.now(TZ_UTC) + dt.timedelta(hours=14)
+        deals = None
+        try:
+            deals = mt5.history_deals_get(from_dt, to_dt)
+        except Exception:
+            deals = None
+
+        trades_by_symbol: dict[str, int] = {b: 0 for b in base_symbols}
+        realized_pnl = 0.0
+        consecutive_losses = 0
+
+        if isinstance(deals, (list, tuple)) and deals:
+            by_pos: dict[int, list] = {}
+            for d in deals:
+                pos_id = getattr(d, "position_id", None)
+                if isinstance(pos_id, int) and pos_id > 0:
+                    by_pos.setdefault(pos_id, []).append(d)
+
+            closed_pnls: list[tuple[pd.Timestamp, float]] = []
+            for pos_id, pos_deals in by_pos.items():
+                if not any(
+                    isinstance(getattr(d, "magic", None), int) and d.magic == self.MAGIC
+                    for d in pos_deals
+                ):
+                    continue
+                pos_deals_sorted = sorted(
+                    pos_deals, key=lambda d: int(getattr(d, "time", 0) or 0)
+                )
+                first_t = getattr(pos_deals_sorted[0], "time", None)
+                if not isinstance(first_t, (int, float)):
+                    continue
+                open_utc = broker_epoch_to_utc(first_t, server_tz)
+                if open_utc < day_start_utc:
+                    continue
+
+                raw_s = getattr(pos_deals_sorted[0], "symbol", self.cfg.symbol)
+                base_s = _to_base_sym(raw_s if isinstance(raw_s, str) else self.cfg.symbol)
+                trades_by_symbol[base_s] = trades_by_symbol.get(base_s, 0) + 1
+
+                pos_pnl = 0.0
+                for d in pos_deals_sorted:
+                    for fld in ("profit", "swap", "commission"):
+                        val = getattr(d, fld, None)
+                        if isinstance(val, (int, float)):
+                            pos_pnl += float(val)
+                if len(pos_deals_sorted) >= 2:
+                    last_t = getattr(pos_deals_sorted[-1], "time", first_t)
+                    close_utc = broker_epoch_to_utc(last_t, server_tz) if isinstance(last_t, (int, float)) else open_utc
+                    realized_pnl += pos_pnl
+                    closed_pnls.append((close_utc, pos_pnl))
+
+            for _, pnl in sorted(closed_pnls, key=lambda x: x[0]):
+                if pnl < 0:
+                    consecutive_losses += 1
+                else:
+                    consecutive_losses = 0
+        else:
+            # Fallback to currently open SweepBot positions if history_deals_get returned none
+            for pos in self.get_open_positions():
+                open_t = pos.get("open_time")
+                if open_t is not None and pd.Timestamp(open_t).tz_convert(TZ_UTC) >= day_start_utc:
+                    base_s = _to_base_sym(pos["symbol"])
+                    trades_by_symbol[base_s] = trades_by_symbol.get(base_s, 0) + 1
+
+        day_start_balance = 0.0
+        try:
+            acc = mt5.account_info()
+            bal = getattr(acc, "balance", None)
+            if isinstance(bal, (int, float)) and bal > 0:
+                day_start_balance = float(bal) - realized_pnl
+        except Exception:
+            day_start_balance = 0.0
+
+        return {
+            "trades_by_symbol": trades_by_symbol,
+            "total_trades": sum(trades_by_symbol.values()),
+            "realized_pnl": realized_pnl,
+            "day_start_balance": day_start_balance,
+            "consecutive_losses": consecutive_losses,
+        }
+
     # ── Safety: close all positions ───────────────────────────────────────────
 
     def close_all_positions(self, symbol: Optional[str] = None, reason: str = "time-exit") -> None:

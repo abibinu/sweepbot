@@ -127,27 +127,10 @@ def run_scalping_portfolio_backtest(
         if m1_df_utc.index.tz is None:
             raise ValueError(f"M1 data for {sym} must have a timezone-aware UTC index")
 
-        base_sym = Config.for_symbol(
-            sym,
+        base_sym = replace(
+            cfg.with_symbol_profile(sym),
             strategy_mode="scalping",
             enable_breakeven=False,
-            risk_per_trade_pct=cfg.risk_per_trade_pct,
-            daily_loss_kill_pct=cfg.daily_loss_kill_pct,
-            max_open_positions=cfg.max_open_positions,
-            scalp_tf_minutes=cfg.scalp_tf_minutes,
-            scalp_lookback_bars=cfg.scalp_lookback_bars,
-            scalp_sweep_min_pips=cfg.scalp_sweep_min_pips,
-            scalp_stop_buffer_pips=cfg.scalp_stop_buffer_pips,
-            scalp_min_stop_pips=cfg.scalp_min_stop_pips,
-            scalp_max_stop_pips=cfg.scalp_max_stop_pips,
-            scalp_target_r=cfg.scalp_target_r,
-            scalp_max_holding_minutes=cfg.scalp_max_holding_minutes,
-            scalp_max_trades_per_day=cfg.scalp_max_trades_per_day,
-            scalp_max_portfolio_trades_per_day=cfg.scalp_max_portfolio_trades_per_day,
-            scalp_session_start_h=cfg.scalp_session_start_h,
-            scalp_session_start_m=cfg.scalp_session_start_m,
-            scalp_end_at_ny_open=cfg.scalp_end_at_ny_open,
-            scalp_min_rejection_ratio=cfg.scalp_min_rejection_ratio,
         )
         scalp_cfg = scalping_execution_config(base_sym)
         assert not scalp_cfg.enable_breakeven, "enable_breakeven must be False in scalping mode"

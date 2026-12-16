@@ -123,21 +123,24 @@ Run a backtest on other supported symbols (e.g., GBPUSD or USDJPY):
 sweepbot backtest --start 2025-01-01 --end 2025-12-31 --symbol GBPUSD
 ```
 
-Run the M5 London sweep-and-reject scalping profile:
+Run the M5 London sweep-and-reject scalping profile (stress-tested with Vantage Raw ECN costs):
 ```bash
-sweepbot backtest --start 2024-01-02 --end 2026-10-25 --symbol EURUSD,GBPUSD,USDJPY --strategy scalping
+sweepbot backtest --start 2024-01-02 --end 2026-10-25 --symbol EURUSD,GBPUSD,USDJPY --strategy scalping --commission 6.0 --spread 0.5
 ```
 
-The configured scalping profile resamples M1 bars into completed M5 bars during the London session
+The locked Candidate B scalping profile resamples M1 bars into completed M5 bars during the London session
 (`12:30 IST` up to New York open at `17:30 IST` summer / `18:30 IST` winter, with zero overlap against the NY sweep strategy),
-detecting two-candle rolling 3-hour (`36` M5 bars) liquidity sweeps >= `1.5` pips with confirming rejection candle closes,
-`7.0–20.0` pip stop bounds (plus `1.0` pip buffer), a `2.5R` target, a `180`-minute maximum holding time,
-`1.0%` risk per trade, and up to `2` trades per day (`2` per symbol / `2` across the portfolio). In the cached `2024-01-02 -> 2026-10-25` test:
-- **3-Pair London Core (`EURUSD, GBPUSD, USDJPY`)**: `804` trades, `37.6%` WR, `+0.120R` avg net (`+96.780R` total net, `25.89R` max DD, 95% CI `[+0.015, +0.229]`).
-  - `EURUSD`: `116` trades, `39.7%` WR, `+20.45R`
-  - `GBPUSD`: `254` trades, `39.8%` WR, `+51.03R`
-  - `USDJPY`: `434` trades, `35.7%` WR, `+25.31R`
-- **All 5 Pairs (`EURUSD, GBPUSD, USDJPY, AUDUSD, USDCAD`)**: `865` trades, `37.8%` WR, `+0.104R` avg net (`+89.68R` total net, `20.90R` max DD).
+detecting two-candle rolling 3-hour (`36` M5 bars) liquidity sweeps >= `2.5` pips with >= `0.5` rejection-wick ratio and confirming candle closes,
+`11.0–25.0` pip stop bounds (plus `1.0` pip buffer), a `2.5R` target, a `180`-minute maximum holding time,
+`1.0%` default risk per trade (`0.35%` recommended on 10% prop drawdown accounts such as FundingPips), and up to `2` trades per day (`2` per symbol / `2` across the portfolio).
+
+Verified walk-forward results (`2024` in-sample -> `2025` & `2026` out-of-sample, `US_EET -> UTC`, `$6.00/lot` round-turn commission + `0.5` pip spread):
+- **3-Pair London Core (`EURUSD, GBPUSD, USDJPY`, `2024–2026`)**: `321` trades, `43.9%` WR, `+0.235R` gross / `+0.180R` net (`+57.62R` total net, `17.95R` commission drag, `20.24R` max DD, 95% CI `[+0.020, +0.340]`).
+  - `EURUSD`: `41` trades, `+15.1R`
+  - `GBPUSD`: `94` trades, `+6.5R`
+  - `USDJPY`: `186` trades, `+36.0R`
+- **Walk-Forward Yearly Split**: `2024` (IS): `99` trades, `39.4%` WR, `+5.52R` (`9.10R` DD) | `2025` (OOS): `155` trades, `43.9%` WR, `+23.80R` (`17.06R` DD) | `2026` (OOS): `67` trades, `50.7%` WR, `+28.31R` (`5.28R` DD).
+- **Seasonal Split**: Summer `+41.4R` (`203` trades, `15.3R` DD) | Winter `+16.2R` (`118` trades, `12.2R` DD).
 
 Live/Demo MT5 execution (`--mode live --strategy scalping`) is enabled; forward-test on a demo account first to confirm live spread and execution quality with your broker.
 
@@ -179,14 +182,16 @@ Run in paper trading mode (tracks positions virtually using live prices):
 sweepbot live --mode paper --symbol EURUSD
 ```
 
-Run the M5 scalper in live/demo or paper mode:
+Run the M5 scalper in live/demo or paper mode (use `--risk-pct 0.35 --max-spread 1.5 --commission 6.0` for prop-firm accounts such as FundingPips, where `20.24R` max DD stays around `~6.8%`):
 ```bash
 sweepbot live --mode live --strategy scalping --symbol EURUSD,GBPUSD,USDJPY
 ```
 
+Live execution includes closed-bar validation, magic-number (`20261026`) position and deal-history ownership, symmetric live spread + `0.10R` entry slippage filtering (`--max-spread`), `MT5_DEVIATION=5` order slippage cap, mid-day restart recovery of daily trade counts and loss limits, and optional `prop_max_drawdown_pct` / `max_consecutive_losses` guards in `config.json`.
+
 This is an M5 intraday scalping strategy (evaluating completed M5 bars from live MT5 M1 streams), not true tick-level high-frequency trading. Forward-test on your demo account to monitor live spreads and slippage before deploying real funds.
 
-Run in live mode with order execution:
+Run in live mode with explicit credentials (prefer `config.json` or environment variables over `--password` so credentials do not appear in OS process lists):
 ```bash
 sweepbot live --mode live --symbol EURUSD --login <account_id> --password <password> --server <broker_server>
 ```

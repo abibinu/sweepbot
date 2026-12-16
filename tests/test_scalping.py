@@ -102,7 +102,7 @@ class TestM5ScalpSignals:
 
     def test_backtest_uses_scalp_target_and_shared_cost_model(self, capsys):
         bars = _sweep_reject_m1_bars()
-        cfg = Config(strategy_mode="scalping", risk_per_trade_pct=1.0)
+        cfg = Config(strategy_mode="scalping", risk_per_trade_pct=1.0, scalp_min_stop_pips=7.0)
 
         trades, metrics = run_scalping_backtest(
             bars,
@@ -127,6 +127,11 @@ class TestM5ScalpSignals:
         assert cfg.risk_per_trade_pct == 1.0
         assert cfg.scalp_max_trades_per_day == 2
         assert cfg.scalp_max_portfolio_trades_per_day == 2
+        assert cfg.scalp_sweep_min_pips == 2.5
+        assert cfg.scalp_min_stop_pips == 11.0
+        assert cfg.scalp_max_stop_pips == 25.0
+        assert cfg.scalp_target_r == 2.5
+        assert cfg.scalp_min_rejection_ratio == 0.5
 
         day1 = pd.Timestamp("2025-06-10 13:00:00", tz=TZ_IST)
         day2 = pd.Timestamp("2025-06-11 13:00:00", tz=TZ_IST)
@@ -148,7 +153,7 @@ class TestM5ScalpSignals:
         bars_gbp = _sweep_reject_m1_bars(start_ist="2025-06-10 11:00:00")
         bars_aud = _sweep_reject_m1_bars(start_ist="2025-06-10 12:00:00")
 
-        cfg = Config(strategy_mode="scalping", risk_per_trade_pct=1.0)
+        cfg = Config(strategy_mode="scalping", risk_per_trade_pct=1.0, scalp_min_stop_pips=7.0)
         assert cfg.enable_breakeven is False
 
         results, metrics, summaries = run_scalping_portfolio_backtest(
@@ -166,3 +171,31 @@ class TestM5ScalpSignals:
         assert results[1].order.account_balance > 10_000.0
         assert metrics.trade_count == 2
         assert summaries["AUDUSD"][0] == 0
+
+    def test_portfolio_backtest_respects_spread_and_commission_overrides(self, capsys):
+        from dataclasses import replace
+        from sweepbot.engine.scalping import run_scalping_portfolio_backtest
+
+        bars_eur = _sweep_reject_m1_bars(start_ist="2025-06-10 10:00:00")
+        bars_gbp = _sweep_reject_m1_bars(start_ist="2025-06-10 11:00:00")
+
+        cfg_low = Config(
+            strategy_mode="scalping",
+            spread_pips=0.2,
+            commission_usd_per_lot=3.0,
+            scalp_min_stop_pips=7.0,
+        )
+        cfg_high = replace(cfg_low, spread_pips=1.5, commission_usd_per_lot=12.0)
+
+        res_low, m_low, _ = run_scalping_portfolio_backtest(
+            {"EURUSD": bars_eur, "GBPUSD": bars_gbp}, cfg=cfg_low, print_log=False
+        )
+        res_high, m_high, _ = run_scalping_portfolio_backtest(
+            {"EURUSD": bars_eur, "GBPUSD": bars_gbp}, cfg=cfg_high, print_log=False
+        )
+        capsys.readouterr()
+
+        assert len(res_low) == 2
+        assert len(res_high) == 2
+        assert m_high.commission_drag > m_low.commission_drag
+        assert m_high.total_net_r < m_low.total_net_r
