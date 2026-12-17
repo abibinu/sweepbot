@@ -10,9 +10,13 @@ dist/
 .coverage
 htmlcov/
 data/cache/
+!data/exports/
+!data/exports/*.csv
+!data/exports/*.md
 *.parquet
 trades*.csv
 *.csv
+!data/exports/*.csv
 *.pkl
 .venv/
 env/
