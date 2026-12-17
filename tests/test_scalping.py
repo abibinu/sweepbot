@@ -102,7 +102,12 @@ class TestM5ScalpSignals:
 
     def test_backtest_uses_scalp_target_and_shared_cost_model(self, capsys):
         bars = _sweep_reject_m1_bars()
-        cfg = Config(strategy_mode="scalping", risk_per_trade_pct=1.0, scalp_min_stop_pips=7.0)
+        cfg = Config(
+            strategy_mode="scalping",
+            risk_per_trade_pct=1.0,
+            scalp_min_stop_pips=7.0,
+            scalp_max_portfolio_trades_per_day=2,
+        )
 
         trades, metrics = run_scalping_backtest(
             bars,
@@ -125,8 +130,8 @@ class TestM5ScalpSignals:
 
         cfg = Config(strategy_mode="scalping")
         assert cfg.risk_per_trade_pct == 1.0
-        assert cfg.scalp_max_trades_per_day == 2
-        assert cfg.scalp_max_portfolio_trades_per_day == 2
+        assert cfg.scalp_max_trades_per_day == 1
+        assert cfg.scalp_max_portfolio_trades_per_day == 1
         assert cfg.scalp_sweep_min_pips == 2.5
         assert cfg.scalp_min_stop_pips == 11.0
         assert cfg.scalp_max_stop_pips == 25.0
@@ -153,7 +158,12 @@ class TestM5ScalpSignals:
         bars_gbp = _sweep_reject_m1_bars(start_ist="2025-06-10 11:00:00")
         bars_aud = _sweep_reject_m1_bars(start_ist="2025-06-10 12:00:00")
 
-        cfg = Config(strategy_mode="scalping", risk_per_trade_pct=1.0, scalp_min_stop_pips=7.0)
+        cfg = Config(
+            strategy_mode="scalping",
+            risk_per_trade_pct=1.0,
+            scalp_min_stop_pips=7.0,
+            scalp_max_portfolio_trades_per_day=2,
+        )
         assert cfg.enable_breakeven is False
 
         results, metrics, summaries = run_scalping_portfolio_backtest(
@@ -184,6 +194,7 @@ class TestM5ScalpSignals:
             spread_pips=0.2,
             commission_usd_per_lot=3.0,
             scalp_min_stop_pips=7.0,
+            scalp_max_portfolio_trades_per_day=2,
         )
         cfg_high = replace(cfg_low, spread_pips=1.5, commission_usd_per_lot=12.0)
 

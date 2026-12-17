@@ -125,22 +125,21 @@ sweepbot backtest --start 2025-01-01 --end 2025-12-31 --symbol GBPUSD
 
 Run the M5 London sweep-and-reject scalping profile (stress-tested with Vantage Raw ECN costs):
 ```bash
-sweepbot backtest --start 2024-01-02 --end 2026-10-25 --symbol EURUSD,GBPUSD,USDJPY --strategy scalping --commission 6.0 --spread 0.5
+sweepbot backtest --start 2024-01-02 --end 2026-10-29 --symbol EURUSD,USDJPY --strategy scalping --commission 6.0 --spread 0.5
 ```
 
-The locked Candidate B scalping profile resamples M1 bars into completed M5 bars during the London session
+The locked **#11** scalping profile runs on **`EURUSD, USDJPY`** and resamples M1 bars into completed M5 bars during the London session
 (`12:30 IST` up to New York open at `17:30 IST` summer / `18:30 IST` winter, with zero overlap against the NY sweep strategy),
 detecting two-candle rolling 3-hour (`36` M5 bars) liquidity sweeps >= `2.5` pips with >= `0.5` rejection-wick ratio and confirming candle closes,
 `11.0–25.0` pip stop bounds (plus `1.0` pip buffer), a `2.5R` target, a `180`-minute maximum holding time,
-`1.0%` default risk per trade (`0.35%` recommended on 10% prop drawdown accounts such as FundingPips), and up to `2` trades per day (`2` per symbol / `2` across the portfolio).
+`1.0%` default risk per trade (`0.75%` recommended on 10% prop drawdown accounts such as FundingPips), and a strict **`1` trade/day** portfolio cap (`1` per symbol / `1` across the portfolio).
 
 Verified walk-forward results (`2024` in-sample -> `2025` & `2026` out-of-sample, `US_EET -> UTC`, `$6.00/lot` round-turn commission + `0.5` pip spread):
-- **3-Pair London Core (`EURUSD, GBPUSD, USDJPY`, `2024–2026`)**: `321` trades, `43.9%` WR, `+0.235R` gross / `+0.180R` net (`+57.62R` total net, `17.95R` commission drag, `20.24R` max DD, 95% CI `[+0.020, +0.340]`).
-  - `EURUSD`: `41` trades, `+15.1R`
-  - `GBPUSD`: `94` trades, `+6.5R`
-  - `USDJPY`: `186` trades, `+36.0R`
-- **Walk-Forward Yearly Split**: `2024` (IS): `99` trades, `39.4%` WR, `+5.52R` (`9.10R` DD) | `2025` (OOS): `155` trades, `43.9%` WR, `+23.80R` (`17.06R` DD) | `2026` (OOS): `67` trades, `50.7%` WR, `+28.31R` (`5.28R` DD).
-- **Seasonal Split**: Summer `+41.4R` (`203` trades, `15.3R` DD) | Winter `+16.2R` (`118` trades, `12.2R` DD).
+- **2-Pair London Core (`EURUSD, USDJPY`, `2024–2026`)**: `187` trades (~`6.5`/month across full 2024–2025 data), `46.5%` WR, `+0.256R` avg net (`+47.85R` total net, **`8.10R` max DD**, 95% CI `[+0.045, +0.473]`).
+  - `EURUSD`: `31` trades, `+13.18R` *(2026 cache starts 2026-07-20)*
+  - `USDJPY`: `156` trades, `+34.67R`
+- **Walk-Forward Yearly Split**: `2024` (IS): `68` trades, `44.1%` WR, `+14.89R` (`6.37R` DD) | `2025` (OOS): `89` trades, `46.1%` WR, `+21.50R` (`8.09R` DD) | `2026` (OOS): `30` trades, `53.3%` WR, `+11.45R` (`3.15R` DD).
+- **Seasonal & Harsh-Cost Stress**: Summer `+32.7R` (`117` trades, `6.5R` DD) | Winter `+15.2R` (`70` trades, `6.8R` DD); at `$8.00/lot + 0.8p` spread: `194` trades, `+0.203R` avg net (`+39.45R`, `7.53R` DD, 95% CI `[+0.003, +0.411]`).
 
 Live/Demo MT5 execution (`--mode live --strategy scalping`) is enabled; forward-test on a demo account first to confirm live spread and execution quality with your broker.
 
@@ -182,9 +181,9 @@ Run in paper trading mode (tracks positions virtually using live prices):
 sweepbot live --mode paper --symbol EURUSD
 ```
 
-Run the M5 scalper in live/demo or paper mode (use `--risk-pct 0.35 --max-spread 1.5 --commission 6.0` for prop-firm accounts such as FundingPips, where `20.24R` max DD stays around `~6.8%`):
+Run the M5 scalper in live/demo or paper mode (use `--risk-pct 0.75 --max-spread 1.5 --commission 6.0` for prop-firm accounts such as FundingPips, where `8.10R` max DD stays around `5.92%` with `+41.5%` simulated return and ~`-0.8%` worst day):
 ```bash
-sweepbot live --mode live --strategy scalping --symbol EURUSD,GBPUSD,USDJPY
+sweepbot live --mode live --strategy scalping --symbol EURUSD,USDJPY
 ```
 
 Live execution includes closed-bar validation, magic-number (`20261026`) position and deal-history ownership, symmetric live spread + `0.10R` entry slippage filtering (`--max-spread`), `MT5_DEVIATION=5` order slippage cap, mid-day restart recovery of daily trade counts and loss limits, and optional `prop_max_drawdown_pct` / `max_consecutive_losses` guards in `config.json`.
@@ -231,11 +230,11 @@ SweepBot supports unattended multi-day operation on an **AWS EC2 Windows** insta
    - Enable **Algo Trading** (`Ctrl+E`) inside MT5 before launching SweepBot, and save your account login in MT5. Order filling modes (`IOC`/`FOK`/`RETURN`) are detected automatically per symbol.
 5. **Launch continuous 24/7 execution**:
    ```powershell
-   python -m sweepbot.cli live --mode live --strategy scalping --symbol EURUSD,GBPUSD,USDJPY
+   python -m sweepbot.cli live --mode live --strategy scalping --symbol EURUSD,USDJPY
    ```
    Or with single-session exit for manual runs/Task Scheduler:
    ```powershell
-   python -m sweepbot.cli live --mode live --strategy scalping --symbol EURUSD,GBPUSD,USDJPY --once
+   python -m sweepbot.cli live --mode live --strategy scalping --symbol EURUSD,USDJPY --once
    ```
 6. **Telegram lifecycle alerts**: In addition to entry, breakeven, close, and kill-switch alerts, SweepBot notifies Telegram on session standby (with next session wake time), MT5 connection drops/recoveries, recoverable loop errors, and process termination (`Ctrl+C`, `SIGTERM`, MT5 connection failure, or fatal errors), with an automatic `certifi` CA fallback for fresh Windows Server VMs.
 

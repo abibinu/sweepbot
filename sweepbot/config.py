@@ -136,8 +136,8 @@ class Config:
     scalp_max_stop_pips: float = 25.0
     scalp_target_r: float = 2.5
     scalp_max_holding_minutes: int = 180
-    scalp_max_trades_per_day: int = 2
-    scalp_max_portfolio_trades_per_day: int = 2
+    scalp_max_trades_per_day: int = 1
+    scalp_max_portfolio_trades_per_day: int = 1
     scalp_session_start_h: int = 12
     scalp_session_start_m: int = 30
     scalp_end_at_ny_open: bool = True
