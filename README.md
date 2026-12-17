@@ -186,7 +186,7 @@ Run the M5 scalper in live/demo or paper mode (`--strategy scalping --symbol EUR
 sweepbot live --mode live
 ```
 
-Live execution includes closed-bar validation (`12:29 IST` pre-arm wake so `07:00 UTC` / `12:30 IST` M5 is evaluated cleanly), magic-number (`20261026`) position ownership and post-restart position adoption, symmetric live spread + `0.10R` entry slippage filtering (`--max-spread`), `MT5_DEVIATION=5` order slippage cap, persisted equity peak & consecutive-loss state (`logs/safety_state.json`), optional `news_blackout_csv`, and risk/prop overrides loaded directly from `config.json` or CLI flags (`--prop-max-dd`, `--max-consec-losses`).
+Live execution includes closed-bar validation (`12:29 IST` pre-arm wake so `07:00 UTC` / `12:30 IST` M5 is evaluated cleanly), magic-number (`20261026`) position ownership and post-restart position adoption, symmetric live spread + `0.10R` entry slippage filtering (`--max-spread`), `MT5_DEVIATION=5` order slippage cap, persisted equity peak & consecutive-loss state (`logs/safety_state.json`), automatic **±5 min high-impact news restriction** (auto-cached ForexFactory JSON + NFP schedule + optional `news_blackout_csv`, blocking entries and deferring manual 180-min time-exits inside `±5m`; `--news-blackout-min` / `--no-news-filter`), and risk/prop overrides loaded directly from `config.json` or CLI flags (`--prop-max-dd`, `--max-consec-losses`).
 
 This is an M5 intraday scalping strategy (evaluating completed M5 bars from live MT5 M1 streams), not true tick-level high-frequency trading. Forward-test on your demo account to monitor live spreads and slippage before deploying real funds.
 

@@ -315,6 +315,10 @@ def verify_tz(ctx, csv_path):
               help="Max overall peak-to-trough drawdown % before halting (e.g. 8.0)")
 @click.option("--max-consec-losses", default=None, type=int,
               help="Max consecutive losing trades before halting session (0 = off)")
+@click.option("--news-filter/--no-news-filter", "news_filter", default=None,
+              help="Block entries & defer manual closes within +/- news window (default: on)")
+@click.option("--news-blackout-min", default=None, type=int,
+              help="Restricted window (+/- minutes) around high-impact news (default: 5)")
 @click.option("--skip-wait", is_flag=True, default=False,
               help="Skip waiting for the strategy's initial session start time")
 @click.option("--once", is_flag=True, default=False,
@@ -326,7 +330,7 @@ def verify_tz(ctx, csv_path):
 @click.option("--server", default=None, help="MT5 broker server")
 @click.option("--mt5-path", default=None, help="Path to MT5 terminal64.exe")
 @click.pass_context
-def live(ctx, mode, strategy, dry_run, symbol, early_only, risk_pct, max_positions, max_spread, commission_usd, prop_max_dd, max_consec_losses, skip_wait, once, tg_token, tg_chat_id, login, password, server, mt5_path):
+def live(ctx, mode, strategy, dry_run, symbol, early_only, risk_pct, max_positions, max_spread, commission_usd, prop_max_dd, max_consec_losses, news_filter, news_blackout_min, skip_wait, once, tg_token, tg_chat_id, login, password, server, mt5_path):
     """Run the live / paper trading session continuously (or single-session with --once)."""
     import dataclasses
     import os
@@ -355,6 +359,10 @@ def live(ctx, mode, strategy, dry_run, symbol, early_only, risk_pct, max_positio
         overrides["prop_max_drawdown_pct"] = prop_max_dd
     if max_consec_losses is not None:
         overrides["max_consecutive_losses"] = max_consec_losses
+    if news_filter is not None:
+        overrides["enable_news_filter"] = news_filter
+    if news_blackout_min is not None:
+        overrides["news_blackout_minutes"] = news_blackout_min
     token = tg_token or os.environ.get("TELEGRAM_BOT_TOKEN")
     chat = tg_chat_id or os.environ.get("TELEGRAM_CHAT_ID")
     if token:
@@ -373,6 +381,12 @@ def live(ctx, mode, strategy, dry_run, symbol, early_only, risk_pct, max_positio
     cfg = Config(**overrides)
     if strategy == "scalping":
         assert not cfg.enable_breakeven, "enable_breakeven must be False in scalping mode"
+    if getattr(cfg, "enable_news_filter", True) and getattr(cfg, "news_calendar_cache_path", None):
+        try:
+            from sweepbot.data.news import refresh_news_calendar_cache
+            refresh_news_calendar_cache(cfg.news_calendar_cache_path)
+        except Exception:
+            pass
 
     notifier = TelegramNotifier(
         bot_token=getattr(cfg, "telegram_bot_token", None),

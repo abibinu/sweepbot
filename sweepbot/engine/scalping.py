@@ -141,6 +141,19 @@ def run_scalping_portfolio_backtest(
 
     all_candidates.sort(key=lambda item: (item[0], item[1]))
 
+    news_events = []
+    if getattr(cfg, "enable_news_filter", True):
+        from sweepbot.data.news import active_news_blackout, load_news_events
+        years_present = sorted({ts.year for ts, _, _ in all_candidates})
+        news_events = load_news_events(
+            news_csv=getattr(cfg, "news_blackout_csv", None),
+            cache_path=None,
+            years=years_present or None,
+            include_nfp=True,
+        )
+    else:
+        active_news_blackout = None
+
     results: list[TradeResult] = []
     balance = float(account_balance)
     open_trades: list[tuple[pd.Timestamp, str, float]] = []
@@ -157,6 +170,11 @@ def run_scalping_portfolio_backtest(
             else:
                 still_open.append((exit_utc, open_sym, pnl_usd))
         open_trades = still_open
+
+        if active_news_blackout is not None and active_news_blackout(
+            entry_utc, sym, news_events, int(getattr(cfg, "news_blackout_minutes", 5) or 5)
+        ):
+            continue
 
         trade_date = trading_day_label(signal.entry_bar_time.tz_convert(TZ_IST))
         if trade_date.weekday() >= 5:

@@ -1312,10 +1312,13 @@ class TestStage1AndStage2Safety:
         assert reason_dd == "prop-drawdown-halt"
 
     def test_scalping_wakes_one_minute_early_for_0700_utc_bar_and_news_blackout(self, monkeypatch, tmp_path):
+        import json
         from dataclasses import replace
+        from sweepbot.data.news import active_news_blackout, load_news_events, refresh_news_calendar_cache
         from sweepbot.live import runner
 
-        cfg = replace(CFG, strategy_mode="scalping")
+        cache_file = str(tmp_path / "news_cache.json")
+        cfg = replace(CFG, strategy_mode="scalping", enable_news_filter=False, news_calendar_cache_path=cache_file)
         slept_targets = []
         monkeypatch.setattr(runner, "_now_ist", lambda: pd.Timestamp("2026-12-16 10:00:00", tz=TZ_IST))
         monkeypatch.setattr(runner, "_sleep_until", lambda target, **kw: slept_targets.append(target))
@@ -1337,14 +1340,88 @@ class TestStage1AndStage2Safety:
             )
         assert slept_targets[0] == pd.Timestamp("2026-12-16 12:29:00", tz=TZ_IST)
 
-        # News blackout within +/- 5 min of event timestamp
+        # Mock ForexFactory JSON feed -> filters High impact only, matches currency-specific windows
+        ff_payload = json.dumps([
+            {"date": "2026-12-16T08:30:00-05:00", "country": "USD", "impact": "High", "title": "USD CPI m/m"},
+            {"date": "2026-12-16T07:00:00-05:00", "country": "EUR", "impact": "High", "title": "ECB Press Conf"},
+            {"date": "2026-12-16T07:00:00-05:00", "country": "GBP", "impact": "Medium", "title": "Minor UK Data"},
+        ]).encode("utf-8")
+
+        class Resp:
+            def read(self):
+                return ff_payload
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        monkeypatch.setattr("urllib.request.urlopen", lambda req, timeout=5, context=None: Resp())
+        cached = refresh_news_calendar_cache(cache_file, max_age_hours=0.0)
+        assert len(cached) == 2
+
+        events = load_news_events(cache_path=cache_file, years=[2026], include_nfp=True)
+        # EUR event at 12:00 UTC hits EURUSD, does NOT hit USDJPY
+        eur_evt_ts = pd.Timestamp("2026-12-16 12:03:00", tz="UTC")
+        assert active_news_blackout(eur_evt_ts, "EURUSD", events, 5) is not None
+        assert active_news_blackout(eur_evt_ts, "USDJPY", events, 5) is None
+        # First Friday 08:30 NY (2026-12-04 13:30 UTC) deterministic NFP fallback hits USD pairs
+        nfp_ts = pd.Timestamp("2026-12-04 13:32:00", tz="UTC")
+        assert active_news_blackout(nfp_ts, "USDJPY", events, 5) is not None
+        assert active_news_blackout(pd.Timestamp("2026-12-16 13:36:00", tz="UTC"), "EURUSD", events, 5) is None
+
+    def test_scalp_session_defers_max_hold_exit_inside_news_blackout(self, monkeypatch, tmp_path):
+        from dataclasses import replace
+        from sweepbot.live import runner
+
         news_csv = tmp_path / "news.csv"
-        news_csv.write_text("timestamp\n2026-12-16 13:30:00+00:00\n", encoding="utf-8")
-        events = runner._load_news_events_utc(replace(cfg, news_blackout_csv=str(news_csv)))
-        inside = pd.Timestamp("2026-12-16 13:27:00", tz="UTC").tz_convert(TZ_IST)
-        outside = pd.Timestamp("2026-12-16 13:36:00", tz="UTC").tz_convert(TZ_IST)
-        assert runner._in_news_blackout(inside, events, 5) is True
-        assert runner._in_news_blackout(outside, events, 5) is False
+        news_csv.write_text(
+            "timestamp,currency,title\n2026-12-16 11:00:00+00:00,USD,FOMC Early Alert\n",
+            encoding="utf-8",
+        )
+        cfg = replace(
+            CFG,
+            strategy_mode="scalping",
+            scalp_max_holding_minutes=180,
+            enable_news_filter=True,
+            news_blackout_csv=str(news_csv),
+            news_blackout_minutes=5,
+            news_calendar_cache_path=str(tmp_path / "empty_cache.json"),
+            safety_state_path=str(tmp_path / "safety.json"),
+        )
+        opened = pd.Timestamp("2026-12-16 07:50:00", tz="UTC").tz_convert(TZ_IST)
+        # 11:02 UTC is 192 min after entry (>= 180m) AND within +/-5m of 11:00 UTC news -> must defer!
+        during_news = pd.Timestamp("2026-12-16 11:02:00", tz="UTC").tz_convert(TZ_IST)
+        after_news = pd.Timestamp("2026-12-16 11:06:00", tz="UTC").tz_convert(TZ_IST)
+
+        closed_tickets = []
+        open_list = [{
+            "ticket": "8801", "symbol": "USDJPY", "direction": "LONG",
+            "lots": 0.5, "open_price": 150.0, "sl": 149.85, "tp": 150.375, "open_time": opened,
+        }]
+        broker = MagicMock()
+        broker.get_account_balance.return_value = 10_000.0
+        broker.verify_server_clock.return_value = (True, "ok")
+        broker.get_m1_bars.return_value = pd.DataFrame()
+        broker.get_open_positions.side_effect = lambda symbol=None: list(open_list)
+        broker.check_sl_tp.return_value = []
+        broker.close_position.side_effect = lambda t: (closed_tickets.append(t), open_list.clear(), True)[2]
+
+        monkeypatch.setattr(runner, "_now_ist", lambda: during_news)
+        runner._run_scalp_session(
+            broker=broker, symbols=["USDJPY"], cfg=cfg, dry_run=False,
+            poll_interval_sec=0.01, wait_for_arm=False, max_bars=1, skip_bar_wait=True,
+            notifier=MagicMock(is_enabled=False),
+        )
+        assert closed_tickets == []
+
+        # Once outside +/-5m window (11:06 UTC), 180m max-hold closes normally
+        monkeypatch.setattr(runner, "_now_ist", lambda: after_news)
+        runner._run_scalp_session(
+            broker=broker, symbols=["USDJPY"], cfg=cfg, dry_run=False,
+            poll_interval_sec=0.01, wait_for_arm=False, max_bars=1, skip_bar_wait=True,
+            notifier=MagicMock(is_enabled=False),
+        )
+        assert closed_tickets == ["8801"]
 
     def test_paper_broker_uses_live_mt5_spread_and_persists_positions(self, tmp_path):
         state_file = str(tmp_path / "paper_state.json")

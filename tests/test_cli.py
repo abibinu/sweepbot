@@ -41,6 +41,7 @@ class TestCli:
             def disconnect(self):
                 pass
 
+        monkeypatch.setattr("sweepbot.data.news.refresh_news_calendar_cache", lambda *a, **kw: [])
         monkeypatch.setattr("sweepbot.live.mt5.MT5Broker", DummyBroker)
         monkeypatch.setattr(
             "sweepbot.live.runner.run_live",
@@ -142,6 +143,7 @@ class TestCli:
             def disconnect(self):
                 captured["disconnected"] = True
 
+        monkeypatch.setattr("sweepbot.data.news.refresh_news_calendar_cache", lambda *a, **kw: [])
         monkeypatch.setattr("sweepbot.live.mt5.MT5Broker", DummyBroker)
         monkeypatch.setattr(
             "sweepbot.live.runner.run_live",
@@ -185,6 +187,7 @@ class TestCli:
             def connect(self):
                 return False
 
+        monkeypatch.setattr("sweepbot.data.news.refresh_news_calendar_cache", lambda *a, **kw: [])
         monkeypatch.setattr("sweepbot.live.mt5.MT5Broker", FailConnectBroker)
         res_fail = CliRunner().invoke(main, [
             "live", "--mode", "live", "--strategy", "scalping",
@@ -233,12 +236,16 @@ class TestCli:
             }),
         )
 
+        monkeypatch.setattr("sweepbot.data.news.refresh_news_calendar_cache", lambda *a, **kw: [])
         res = CliRunner().invoke(main, [
             "live", "--mode", "live", "--once", "--skip-wait",
             "--prop-max-dd", "8.0", "--max-consec-losses", "3",
+            "--news-blackout-min", "7",
         ])
         assert res.exit_code == 0
         assert captured["strategy_mode"] == "scalping"
         assert captured["symbols"] == ["EURUSD", "USDJPY"]
         assert captured["cfg"].prop_max_drawdown_pct == 8.0
         assert captured["cfg"].max_consecutive_losses == 3
+        assert captured["cfg"].enable_news_filter is True
+        assert captured["cfg"].news_blackout_minutes == 7

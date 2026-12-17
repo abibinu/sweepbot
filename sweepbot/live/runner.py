@@ -28,6 +28,7 @@ from rich.console import Console
 from rich.table import Table
 
 from sweepbot.config import CFG, Config, TZ_IST, TZ_UTC
+from sweepbot.data.news import active_news_blackout, load_news_events, refresh_news_calendar_cache
 from sweepbot.data.resample import resample_m1_to_m15
 from sweepbot.data.timeutil import get_session_times, trading_day_label
 from sweepbot.levels import DayLevels, compute_levels
@@ -315,25 +316,6 @@ def _poll_closed_trades(
     return consec_losses, changed
 
 
-def _load_news_events_utc(cfg: Config) -> list[pd.Timestamp]:
-    """Load optional UTC high-impact news timestamps from *cfg.news_blackout_csv*."""
-    csv_path = getattr(cfg, "news_blackout_csv", None)
-    if not csv_path:
-        return []
-    path = Path(csv_path)
-    if not path.exists():
-        log.warning("[NEWS BLACKOUT] File not found: %s", path)
-        return []
-    try:
-        df = pd.read_csv(path)
-        col = next((c for c in ("timestamp", "datetime", "time", "date") if c in df.columns), df.columns[0])
-        ts_list = pd.to_datetime(df[col], utc=True, errors="coerce").dropna().tolist()
-        return [pd.Timestamp(t) for t in ts_list]
-    except Exception as exc:
-        log.warning("[NEWS BLACKOUT] Failed to read %s: %s", path, exc)
-        return []
-
-
 def _init_session_safety_state(
     broker: BrokerBase,
     trade_date: dt.date,
@@ -377,15 +359,6 @@ def _init_session_safety_state(
         _save_safety_state(cfg, initial_balance, peak_equity, consec_losses, processed_tickets)
     kill_threshold = start_balance * (1.0 - cfg.daily_loss_kill_pct / 100.0)
     return start_balance, initial_balance, peak_equity, consec_losses, processed_tickets, kill_threshold
-
-
-def _in_news_blackout(now_ist: pd.Timestamp, events_utc: list[pd.Timestamp], window_min: int) -> bool:
-    """Return True if *now_ist* is within +/- *window_min* of any scheduled news event."""
-    if not events_utc or window_min <= 0:
-        return False
-    now_utc = now_ist.tz_convert(TZ_UTC)
-    limit_sec = float(window_min) * 60.0
-    return any(abs((now_utc - evt).total_seconds()) <= limit_sec for evt in events_utc)
 
 
 def _restore_daily_safety_state(
@@ -566,7 +539,16 @@ def _run_sweep_session(
 
     session_tickets: list[str] = []
     _adopt_open_positions(broker, session_tickets)
-    news_events_utc = _load_news_events_utc(cfg)
+    news_events = (
+        load_news_events(
+            news_csv=getattr(cfg, "news_blackout_csv", None),
+            cache_path=getattr(cfg, "news_calendar_cache_path", None),
+            years=[trade_date.year],
+            include_nfp=True,
+        )
+        if getattr(cfg, "enable_news_filter", True)
+        else []
+    )
     bar_idx = 0
     end_reason = "session-complete"
 
@@ -666,9 +648,15 @@ def _run_sweep_session(
             cfg_s = cfg_map[sym]
             sm = sm_map[sym]
 
-            if _in_news_blackout(_now_ist(), news_events_utc, int(getattr(cfg, "news_blackout_minutes", 5) or 5)):
-                log.warning("[NEWS BLACKOUT] Skipping %s entry within +/-%dm of high-impact news.", sym, cfg.news_blackout_minutes)
-                break
+            news_hit = active_news_blackout(
+                _now_ist(), sym, news_events, int(getattr(cfg, "news_blackout_minutes", 5) or 5)
+            )
+            if news_hit is not None:
+                log.warning(
+                    "[NEWS BLACKOUT] Skipping %s entry within +/-%dm of %s (%s).",
+                    sym, cfg.news_blackout_minutes, news_hit.title, news_hit.currency,
+                )
+                continue
 
             open_positions = broker.get_open_positions()
             if len(open_positions) >= cfg.max_open_positions:
@@ -808,6 +796,12 @@ def _run_continuous_loop(
             time.sleep(60.0)
             continue
         was_disconnected = False
+
+        if getattr(cfg, "enable_news_filter", True) and getattr(cfg, "news_calendar_cache_path", None):
+            try:
+                refresh_news_calendar_cache(cfg.news_calendar_cache_path)
+            except Exception as exc:
+                log.debug("News calendar refresh skipped: %s", exc)
 
         try:
             trade_date, end_reason, trades_count, end_equity = session_fn(
@@ -976,7 +970,16 @@ def _run_scalp_session(
     last_seen: dict[str, pd.Timestamp] = {}
     session_tickets: set[str] = set()
     _adopt_open_positions(broker, session_tickets)
-    news_events_utc = _load_news_events_utc(cfg)
+    news_events = (
+        load_news_events(
+            news_csv=getattr(cfg, "news_blackout_csv", None),
+            cache_path=getattr(cfg, "news_calendar_cache_path", None),
+            years=[trade_date.year],
+            include_nfp=True,
+        )
+        if getattr(cfg, "enable_news_filter", True)
+        else []
+    )
 
     log.info(
         "M%d sweep-reject scalping started | symbols=%s | risk=%.2f%% | target=%.2fR | max hold=%d min | entries until %s IST",
@@ -1082,6 +1085,16 @@ def _run_scalp_session(
             if opened_at.tzinfo is None:
                 opened_at = opened_at.tz_localize(TZ_IST)
             if (now - opened_at.tz_convert(TZ_IST)).total_seconds() >= cfg.scalp_max_holding_minutes * 60:
+                pos_sym = str(position.get("symbol", symbols[0] if symbols else cfg.symbol))
+                news_hit = active_news_blackout(
+                    now, pos_sym, news_events, int(getattr(cfg, "news_blackout_minutes", 5) or 5)
+                )
+                if news_hit is not None:
+                    log.warning(
+                        "[NEWS BLACKOUT] Deferring 180m max-hold close for %s (%s) inside +/-%dm of %s.",
+                        position["ticket"], pos_sym, cfg.news_blackout_minutes, news_hit.title,
+                    )
+                    continue
                 log.info("Maximum holding time reached for %s; closing.", position["ticket"])
                 broker.close_position(position["ticket"])
                 session_tickets.discard(position["ticket"])
@@ -1116,9 +1129,15 @@ def _run_scalp_session(
 
         for sym in symbols:
             cfg_s = cfg_map[sym]
-            if _in_news_blackout(now, news_events_utc, int(getattr(cfg, "news_blackout_minutes", 5) or 5)):
-                log.warning("[NEWS BLACKOUT] Skipping %s entry within +/-%dm of high-impact news.", sym, cfg.news_blackout_minutes)
-                break
+            news_hit = active_news_blackout(
+                now, sym, news_events, int(getattr(cfg, "news_blackout_minutes", 5) or 5)
+            )
+            if news_hit is not None:
+                log.warning(
+                    "[NEWS BLACKOUT] Skipping %s entry within +/-%dm of %s (%s).",
+                    sym, cfg.news_blackout_minutes, news_hit.title, news_hit.currency,
+                )
+                continue
             if sum(trades_today.values()) >= cfg.scalp_max_portfolio_trades_per_day:
                 break
             if trades_today[sym] >= cfg_s.scalp_max_trades_per_day:

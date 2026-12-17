@@ -197,6 +197,11 @@ class Config:
                     return default
             return default
 
+        def _as_bool(v) -> bool:
+            if isinstance(v, bool):
+                return v
+            return str(v).strip().lower() not in ("0", "false", "no", "off")
+
         object.__setattr__(self, "scalp_target_r", _pick(self.scalp_target_r, None, "scalp_target_r", float, 2.5))
         object.__setattr__(self, "scalp_max_holding_minutes", _pick(self.scalp_max_holding_minutes, None, "scalp_max_holding_minutes", int, 180))
         object.__setattr__(self, "risk_per_trade_pct", _pick(self.risk_per_trade_pct, "SWEEPBOT_RISK_PCT", "risk_per_trade_pct", float, 1.0))
@@ -209,8 +214,10 @@ class Config:
         object.__setattr__(self, "max_consecutive_losses", _pick(self.max_consecutive_losses, "MAX_CONSECUTIVE_LOSSES", "max_consecutive_losses", int, 0))
         object.__setattr__(self, "prop_initial_balance", _pick(self.prop_initial_balance, "PROP_INITIAL_BALANCE", "prop_initial_balance", float, None))
         object.__setattr__(self, "safety_state_path", _pick(self.safety_state_path, "SWEEPBOT_SAFETY_STATE_PATH", "safety_state_path", str, "logs/safety_state.json"))
+        object.__setattr__(self, "enable_news_filter", _pick(self.enable_news_filter, "SWEEPBOT_NEWS_FILTER", "enable_news_filter", _as_bool, True))
         object.__setattr__(self, "news_blackout_csv", _pick(self.news_blackout_csv, "SWEEPBOT_NEWS_CSV", "news_blackout_csv", str, None))
         object.__setattr__(self, "news_blackout_minutes", _pick(self.news_blackout_minutes, "SWEEPBOT_NEWS_MINUTES", "news_blackout_minutes", int, 5))
+        object.__setattr__(self, "news_calendar_cache_path", _pick(self.news_calendar_cache_path, "SWEEPBOT_NEWS_CACHE", "news_calendar_cache_path", str, "logs/news_calendar_cache.json"))
 
         if self.telegram_bot_token is None:
             token = os.environ.get("TELEGRAM_BOT_TOKEN") or local_cfg.get("telegram_bot_token")
@@ -299,8 +306,10 @@ class Config:
     max_consecutive_losses: Optional[int] = None   # Optional consecutive-loss daily halt (0 = off)
     prop_initial_balance: Optional[float] = None   # Optional fixed prop floor start equity
     safety_state_path: Optional[str] = None        # Persisted equity peak / streak state file
+    enable_news_filter: Optional[bool] = None      # Block entries & defer exits inside +/- news window
     news_blackout_csv: Optional[str] = None        # Optional CSV of UTC high-impact news timestamps
     news_blackout_minutes: Optional[int] = None    # +/- minutes around high-impact news to block entries
+    news_calendar_cache_path: Optional[str] = None  # Cached ForexFactory high-impact calendar JSON
 
     # ── Data cache directory (relative to project root) ──────────────────────
     data_dir: str = "data/cache"
