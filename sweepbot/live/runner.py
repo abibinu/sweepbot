@@ -17,7 +17,9 @@ from __future__ import annotations
 
 import datetime as dt
 import gc
+import json
 import logging
+from pathlib import Path
 import time
 from typing import Optional
 
@@ -192,6 +194,7 @@ def _get_live_order_quote(
     if isinstance(bid, (int, float)) and isinstance(ask, (int, float)) and order_cfg.pip > 0:
         live_spread_pips = max(0.0, (float(ask) - float(bid)) / order_cfg.pip)
         max_sp = getattr(order_cfg, "max_spread_pips", 1.5)
+        log.info("[SPREAD] %s live_spread=%.2fp (limit %.2fp)", sym, live_spread_pips, max_sp)
         if live_spread_pips > max_sp:
             log.warning(
                 "[SPREAD GUARD] Skipping %s: live spread %.2fp > max %.2fp",
@@ -201,6 +204,188 @@ def _get_live_order_quote(
         return float(bid), replace(order_cfg, spread_pips=live_spread_pips)
 
     return float(bid), order_cfg
+
+
+def _load_safety_state(cfg: Config) -> dict:
+    """Load persisted equity peak / consecutive loss state if configured and matching account."""
+    path_str = getattr(cfg, "safety_state_path", None)
+    if not path_str:
+        return {}
+    path = Path(path_str)
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return {}
+        cur_login = getattr(cfg, "mt5_login", None)
+        saved_login = data.get("account_login")
+        if cur_login is not None and saved_login is not None and int(saved_login) != int(cur_login):
+            log.info("[SAFETY STATE] Account login changed (%s -> %s); resetting persisted peak/streak.", saved_login, cur_login)
+            return {}
+        return data
+    except Exception as exc:
+        log.warning("[SAFETY STATE] Failed to read %s: %s", path, exc)
+        return {}
+
+
+def _save_safety_state(
+    cfg: Config,
+    initial_balance: float,
+    peak_equity: float,
+    consec_losses: int,
+    processed_tickets: list[str],
+) -> None:
+    """Persist prop drawdown floor, peak equity, and loss streak across restarts/days."""
+    path_str = getattr(cfg, "safety_state_path", None)
+    if not path_str:
+        return
+    try:
+        path = Path(path_str)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "account_login": getattr(cfg, "mt5_login", None),
+            "initial_balance": float(initial_balance),
+            "peak_equity": float(peak_equity),
+            "consec_losses": int(consec_losses),
+            "processed_tickets": processed_tickets[-50:],
+            "updated_at": _now_ist().isoformat(),
+        }
+        path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    except Exception as exc:
+        log.warning("[SAFETY STATE] Failed to save %s: %s", path_str, exc)
+
+
+def _adopt_open_positions(broker: BrokerBase, session_tickets) -> None:
+    """Adopt any open SweepBot-magic positions so max-hold and time-exit manage them after restarts."""
+    try:
+        open_positions = broker.get_open_positions()
+    except Exception:
+        return
+    for pos in open_positions:
+        t = str(pos.get("ticket", ""))
+        if not t:
+            continue
+        if isinstance(session_tickets, set):
+            if t not in session_tickets:
+                session_tickets.add(t)
+                log.warning(
+                    "[POSITION ADOPTION] Adopted open position ticket=%s (%s) into session management.",
+                    t, pos.get("symbol", "?"),
+                )
+        else:
+            if t not in session_tickets:
+                session_tickets.append(t)
+                log.warning(
+                    "[POSITION ADOPTION] Adopted open position ticket=%s (%s) into session management.",
+                    t, pos.get("symbol", "?"),
+                )
+
+
+def _poll_closed_trades(
+    broker: BrokerBase,
+    session_tickets,
+    notifier: TelegramNotifier,
+    consec_losses: int,
+    processed_tickets: list[str],
+) -> tuple[int, bool]:
+    """Check broker SL/TP closures, update live consecutive-loss streak, and trim session_tickets."""
+    if not hasattr(broker, "check_sl_tp"):
+        return consec_losses, False
+    closed = broker.check_sl_tp(notifier=notifier)
+    changed = False
+    for ticket in closed:
+        t_str = str(ticket)
+        if isinstance(session_tickets, set):
+            session_tickets.discard(t_str)
+        elif t_str in session_tickets:
+            session_tickets.remove(t_str)
+        if t_str in processed_tickets:
+            continue
+        pnl = None
+        if hasattr(broker, "get_last_closed_pnl"):
+            pnl = broker.get_last_closed_pnl(t_str)
+        if isinstance(pnl, (int, float)):
+            if float(pnl) < 0:
+                consec_losses += 1
+            else:
+                consec_losses = 0
+            changed = True
+        processed_tickets.append(t_str)
+    return consec_losses, changed
+
+
+def _load_news_events_utc(cfg: Config) -> list[pd.Timestamp]:
+    """Load optional UTC high-impact news timestamps from *cfg.news_blackout_csv*."""
+    csv_path = getattr(cfg, "news_blackout_csv", None)
+    if not csv_path:
+        return []
+    path = Path(csv_path)
+    if not path.exists():
+        log.warning("[NEWS BLACKOUT] File not found: %s", path)
+        return []
+    try:
+        df = pd.read_csv(path)
+        col = next((c for c in ("timestamp", "datetime", "time", "date") if c in df.columns), df.columns[0])
+        ts_list = pd.to_datetime(df[col], utc=True, errors="coerce").dropna().tolist()
+        return [pd.Timestamp(t) for t in ts_list]
+    except Exception as exc:
+        log.warning("[NEWS BLACKOUT] Failed to read %s: %s", path, exc)
+        return []
+
+
+def _init_session_safety_state(
+    broker: BrokerBase,
+    trade_date: dt.date,
+    symbols: list[str],
+    cfg: Config,
+    trades_today: dict[str, int],
+    max_bars: Optional[int],
+) -> tuple[float, float, float, int, list[str], float]:
+    """Initialize (start_balance, initial_balance, peak_equity, consec_losses, processed_tickets, kill_threshold)."""
+    cur_balance = broker.get_account_balance()
+    start_balance = cur_balance
+    consec_losses = 0
+    processed_tickets: list[str] = []
+    hist_consec = 0
+    hist_closed_pnls = False
+    if max_bars is None:
+        start_balance, hist_consec = _restore_daily_safety_state(
+            broker, trade_date, symbols, cfg, start_balance, trades_today
+        )
+        hist_closed_pnls = hist_consec > 0
+    saved_state = _load_safety_state(cfg) if max_bars is None else {}
+    prop_initial = getattr(cfg, "prop_initial_balance", None)
+    initial_balance = (
+        float(prop_initial)
+        if isinstance(prop_initial, (int, float)) and prop_initial > 0
+        else float(saved_state.get("initial_balance") or start_balance)
+    )
+    peak_equity = max(
+        float(saved_state.get("peak_equity") or 0.0),
+        initial_balance,
+        start_balance,
+        cur_balance,
+    )
+    if saved_state and isinstance(saved_state.get("consec_losses"), int):
+        consec_losses = int(saved_state["consec_losses"])
+    if hist_closed_pnls:
+        consec_losses = max(consec_losses, hist_consec)
+    if isinstance(saved_state.get("processed_tickets"), list):
+        processed_tickets = [str(t) for t in saved_state["processed_tickets"]]
+    if max_bars is None:
+        _save_safety_state(cfg, initial_balance, peak_equity, consec_losses, processed_tickets)
+    kill_threshold = start_balance * (1.0 - cfg.daily_loss_kill_pct / 100.0)
+    return start_balance, initial_balance, peak_equity, consec_losses, processed_tickets, kill_threshold
+
+
+def _in_news_blackout(now_ist: pd.Timestamp, events_utc: list[pd.Timestamp], window_min: int) -> bool:
+    """Return True if *now_ist* is within +/- *window_min* of any scheduled news event."""
+    if not events_utc or window_min <= 0:
+        return False
+    now_utc = now_ist.tz_convert(TZ_UTC)
+    limit_sec = float(window_min) * 60.0
+    return any(abs((now_utc - evt).total_seconds()) <= limit_sec for evt in events_utc)
 
 
 def _restore_daily_safety_state(
@@ -364,14 +549,14 @@ def _run_sweep_session(
                 equity = 0.0
             return trade_date, "clock-mismatch", 0, equity
 
-    start_balance = broker.get_account_balance()
-    consec_losses = 0
-    if max_bars is None:
-        start_balance, consec_losses = _restore_daily_safety_state(
-            broker, trade_date, symbol_list, cfg, start_balance, trades_today
-        )
-    kill_threshold = start_balance * (1.0 - cfg.daily_loss_kill_pct / 100.0)
-    peak_equity = start_balance
+    (
+        start_balance,
+        initial_balance,
+        peak_equity,
+        consec_losses,
+        processed_tickets,
+        kill_threshold,
+    ) = _init_session_safety_state(broker, trade_date, symbol_list, cfg, trades_today, max_bars)
     print_portfolio_dashboard(levels_map, cfg_map, start_balance, kill_threshold, trade_date)
 
     if notifier.is_enabled:
@@ -380,6 +565,8 @@ def _run_sweep_session(
         notifier.notify_startup(str(trade_date), active_symbols, start_balance, kill_threshold, mode=mode_label)
 
     session_tickets: list[str] = []
+    _adopt_open_positions(broker, session_tickets)
+    news_events_utc = _load_news_events_utc(cfg)
     bar_idx = 0
     end_reason = "session-complete"
 
@@ -390,6 +577,7 @@ def _run_sweep_session(
             break
 
         now = _now_ist()
+        _adopt_open_positions(broker, session_tickets)
 
         if now >= time_exit:
             log.warning(
@@ -401,7 +589,10 @@ def _run_sweep_session(
             break
 
         current_balance = broker.get_account_balance()
-        peak_equity = max(peak_equity, current_balance)
+        if current_balance > peak_equity:
+            peak_equity = current_balance
+            if max_bars is None:
+                _save_safety_state(cfg, initial_balance, peak_equity, consec_losses, processed_tickets)
         if _prop_drawdown_breached(current_balance, peak_equity, cfg):
             log.error(
                 "[PROP DRAWDOWN GUARD] Equity %.2f breached %.2f%% limit from peak %.2f — closing positions.",
@@ -427,11 +618,11 @@ def _run_sweep_session(
             end_reason = "kill-switch"
             break
 
-        if hasattr(broker, "check_sl_tp"):
-            closed = broker.check_sl_tp(notifier=notifier)
-            for t in closed:
-                if t in session_tickets:
-                    session_tickets.remove(t)
+        consec_losses, streak_changed = _poll_closed_trades(
+            broker, session_tickets, notifier, consec_losses, processed_tickets
+        )
+        if streak_changed and max_bars is None:
+            _save_safety_state(cfg, initial_balance, peak_equity, consec_losses, processed_tickets)
 
         if not skip_bar_wait:
             next_bar_close = _next_m15_close(now, cfg)
@@ -441,11 +632,11 @@ def _run_sweep_session(
                     break
                 if broker.get_account_balance() <= kill_threshold:
                     break
-                if hasattr(broker, "check_sl_tp"):
-                    closed = broker.check_sl_tp(notifier=notifier)
-                    for t in closed:
-                        if t in session_tickets:
-                            session_tickets.remove(t)
+                consec_losses, streak_changed = _poll_closed_trades(
+                    broker, session_tickets, notifier, consec_losses, processed_tickets
+                )
+                if streak_changed and max_bars is None:
+                    _save_safety_state(cfg, initial_balance, peak_equity, consec_losses, processed_tickets)
 
                 remaining_sec = (next_bar_close - cur_now).total_seconds()
                 sleep_chunk = min(poll_interval_sec, max(0.05, remaining_sec))
@@ -474,6 +665,10 @@ def _run_sweep_session(
         for sym in active_symbols:
             cfg_s = cfg_map[sym]
             sm = sm_map[sym]
+
+            if _in_news_blackout(_now_ist(), news_events_utc, int(getattr(cfg, "news_blackout_minutes", 5) or 5)):
+                log.warning("[NEWS BLACKOUT] Skipping %s entry within +/-%dm of high-impact news.", sym, cfg.news_blackout_minutes)
+                break
 
             open_positions = broker.get_open_positions()
             if len(open_positions) >= cfg.max_open_positions:
@@ -592,8 +787,13 @@ def _run_continuous_loop(
             sess_date, start_time, _, _ = _next_trading_session(
                 now, strategy_mode, cfg, after_date=after_date
             )
-            if now < start_time:
-                if session_idx == 1 and (start_time - now).total_seconds() > 300 and notifier.is_enabled:
+            wake_time = (
+                start_time - pd.Timedelta(minutes=1)
+                if strategy_mode == "scalping"
+                else start_time
+            )
+            if now < wake_time:
+                if session_idx == 1 and (wake_time - now).total_seconds() > 300 and notifier.is_enabled:
                     notifier.notify_connection(
                         "STANDBY",
                         (
@@ -601,7 +801,7 @@ def _run_continuous_loop(
                             f"for {strategy_mode.upper()} session ({sess_date})."
                         ),
                     )
-                _sleep_until(start_time, label=f"{strategy_mode} session {sess_date}")
+                _sleep_until(wake_time, label=f"{strategy_mode} session {sess_date}")
 
         if not _ensure_broker_connected(broker, notifier, was_disconnected=was_disconnected):
             was_disconnected = True
@@ -736,11 +936,16 @@ def _run_scalp_session(
         return trade_date, "weekend-closed", 0, equity
 
     scalp_start, entry_end, time_exit = _session_bounds_for_date(trade_date, "scalping", cfg)
+    arm_wake = scalp_start - pd.Timedelta(minutes=1)
 
-    if wait_for_arm and now < scalp_start:
-        _sleep_until(scalp_start, label="scalping session open")
+    if wait_for_arm and now < arm_wake:
+        _sleep_until(arm_wake, label="scalping session open")
     if max_bars is None and _now_ist() >= time_exit:
         log.info("Scalping session has ended for today.")
+        stale_tickets: set[str] = set()
+        _adopt_open_positions(broker, stale_tickets)
+        if stale_tickets:
+            _close_scalp_positions(broker, stale_tickets)
         try:
             equity = broker.get_account_balance()
         except Exception:
@@ -759,17 +964,19 @@ def _run_scalp_session(
     for cfg_s in cfg_map.values():
         assert not cfg_s.enable_breakeven, "enable_breakeven must be False in scalping mode"
 
-    start_balance = broker.get_account_balance()
     trades_today = {sym: 0 for sym in symbols}
-    consec_losses = 0
-    if max_bars is None:
-        start_balance, consec_losses = _restore_daily_safety_state(
-            broker, trade_date, symbols, cfg, start_balance, trades_today
-        )
-    kill_threshold = start_balance * (1.0 - cfg.daily_loss_kill_pct / 100.0)
-    peak_equity = start_balance
+    (
+        start_balance,
+        initial_balance,
+        peak_equity,
+        consec_losses,
+        processed_tickets,
+        kill_threshold,
+    ) = _init_session_safety_state(broker, trade_date, symbols, cfg, trades_today, max_bars)
     last_seen: dict[str, pd.Timestamp] = {}
     session_tickets: set[str] = set()
+    _adopt_open_positions(broker, session_tickets)
+    news_events_utc = _load_news_events_utc(cfg)
 
     log.info(
         "M%d sweep-reject scalping started | symbols=%s | risk=%.2f%% | target=%.2fR | max hold=%d min | entries until %s IST",
@@ -815,13 +1022,17 @@ def _run_scalp_session(
     last_heartbeat_hour = -1
     while max_bars is None or bar_count < max_bars:
         now = _now_ist()
+        _adopt_open_positions(broker, session_tickets)
         if now >= time_exit and max_bars is None:
             log.info("Scalping session exit reached; closing positions.")
             _close_scalp_positions(broker, session_tickets)
             end_reason = "time-exit"
             break
         cur_balance = broker.get_account_balance()
-        peak_equity = max(peak_equity, cur_balance)
+        if cur_balance > peak_equity:
+            peak_equity = cur_balance
+            if max_bars is None:
+                _save_safety_state(cfg, initial_balance, peak_equity, consec_losses, processed_tickets)
         if _prop_drawdown_breached(cur_balance, peak_equity, cfg):
             log.error(
                 "[PROP DRAWDOWN GUARD] Equity %.2f breached %.2f%% limit from peak %.2f — closing positions.",
@@ -847,9 +1058,18 @@ def _run_scalp_session(
             end_reason = "consecutive-loss-halt"
             break
 
-        if hasattr(broker, "check_sl_tp"):
-            for ticket in broker.check_sl_tp(notifier=notifier):
-                session_tickets.discard(ticket)
+        consec_losses, streak_changed = _poll_closed_trades(
+            broker, session_tickets, notifier, consec_losses, processed_tickets
+        )
+        if streak_changed and max_bars is None:
+            _save_safety_state(cfg, initial_balance, peak_equity, consec_losses, processed_tickets)
+        if cfg.max_consecutive_losses > 0 and consec_losses >= cfg.max_consecutive_losses:
+            log.warning(
+                "[CONSECUTIVE LOSS HALT] %d consecutive losses reached mid-session; standing by for next session.",
+                consec_losses,
+            )
+            end_reason = "consecutive-loss-halt"
+            break
 
         # Close stale scalp positions opened by this session only.
         for position in broker.get_open_positions():
@@ -896,6 +1116,9 @@ def _run_scalp_session(
 
         for sym in symbols:
             cfg_s = cfg_map[sym]
+            if _in_news_blackout(now, news_events_utc, int(getattr(cfg, "news_blackout_minutes", 5) or 5)):
+                log.warning("[NEWS BLACKOUT] Skipping %s entry within +/-%dm of high-impact news.", sym, cfg.news_blackout_minutes)
+                break
             if sum(trades_today.values()) >= cfg.scalp_max_portfolio_trades_per_day:
                 break
             if trades_today[sym] >= cfg_s.scalp_max_trades_per_day:

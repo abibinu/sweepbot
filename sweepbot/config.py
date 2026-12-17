@@ -134,8 +134,8 @@ class Config:
     scalp_stop_buffer_pips: float = 1.0
     scalp_min_stop_pips: float = 11.0
     scalp_max_stop_pips: float = 25.0
-    scalp_target_r: float = 2.5
-    scalp_max_holding_minutes: int = 180
+    scalp_target_r: Optional[float] = None
+    scalp_max_holding_minutes: Optional[int] = None
     scalp_max_trades_per_day: int = 1
     scalp_max_portfolio_trades_per_day: int = 1
     scalp_session_start_h: int = 12
@@ -183,6 +183,34 @@ class Config:
 
         import os
         local_cfg = load_local_config()
+
+        def _pick(field_val, env_key: Optional[str], json_key: str, cast, default):
+            if field_val is not None:
+                return field_val
+            raw = (os.environ.get(env_key) if env_key else None)
+            if raw in (None, ""):
+                raw = local_cfg.get(json_key)
+            if raw not in (None, ""):
+                try:
+                    return cast(raw)
+                except (TypeError, ValueError):
+                    return default
+            return default
+
+        object.__setattr__(self, "scalp_target_r", _pick(self.scalp_target_r, None, "scalp_target_r", float, 2.5))
+        object.__setattr__(self, "scalp_max_holding_minutes", _pick(self.scalp_max_holding_minutes, None, "scalp_max_holding_minutes", int, 180))
+        object.__setattr__(self, "risk_per_trade_pct", _pick(self.risk_per_trade_pct, "SWEEPBOT_RISK_PCT", "risk_per_trade_pct", float, 1.0))
+        object.__setattr__(self, "spread_pips", _pick(self.spread_pips, "SWEEPBOT_SPREAD_PIPS", "spread_pips", float, 0.2))
+        object.__setattr__(self, "commission_usd_per_lot", _pick(self.commission_usd_per_lot, "SWEEPBOT_COMMISSION_USD", "commission_usd_per_lot", float, 3.00))
+        object.__setattr__(self, "daily_loss_kill_pct", _pick(self.daily_loss_kill_pct, "SWEEPBOT_DAILY_KILL_PCT", "daily_loss_kill_pct", float, 1.5))
+        object.__setattr__(self, "max_open_positions", _pick(self.max_open_positions, "SWEEPBOT_MAX_POSITIONS", "max_open_positions", int, 3))
+        object.__setattr__(self, "max_spread_pips", _pick(self.max_spread_pips, "SWEEPBOT_MAX_SPREAD_PIPS", "max_spread_pips", float, 1.5))
+        object.__setattr__(self, "prop_max_drawdown_pct", _pick(self.prop_max_drawdown_pct, "PROP_MAX_DRAWDOWN_PCT", "prop_max_drawdown_pct", float, None))
+        object.__setattr__(self, "max_consecutive_losses", _pick(self.max_consecutive_losses, "MAX_CONSECUTIVE_LOSSES", "max_consecutive_losses", int, 0))
+        object.__setattr__(self, "prop_initial_balance", _pick(self.prop_initial_balance, "PROP_INITIAL_BALANCE", "prop_initial_balance", float, None))
+        object.__setattr__(self, "safety_state_path", _pick(self.safety_state_path, "SWEEPBOT_SAFETY_STATE_PATH", "safety_state_path", str, "logs/safety_state.json"))
+        object.__setattr__(self, "news_blackout_csv", _pick(self.news_blackout_csv, "SWEEPBOT_NEWS_CSV", "news_blackout_csv", str, None))
+        object.__setattr__(self, "news_blackout_minutes", _pick(self.news_blackout_minutes, "SWEEPBOT_NEWS_MINUTES", "news_blackout_minutes", int, 5))
 
         if self.telegram_bot_token is None:
             token = os.environ.get("TELEGRAM_BOT_TOKEN") or local_cfg.get("telegram_bot_token")
@@ -257,18 +285,22 @@ class Config:
         )
 
     # ── Risk ─────────────────────────────────────────────────────────────────
-    risk_per_trade_pct: float = 1.0
+    risk_per_trade_pct: Optional[float] = None
 
     # ── Cost model ───────────────────────────────────────────────────────────
-    spread_pips: float = 0.2          # Half-spread applied to entry/exit
-    commission_usd_per_lot: float = 3.00  # Per standard lot (round-trip)
+    spread_pips: Optional[float] = None          # Half-spread applied to entry/exit
+    commission_usd_per_lot: Optional[float] = None  # Per standard lot (round-trip)
 
     # ── Daily safety limits ───────────────────────────────────────────────────
-    daily_loss_kill_pct: float = 1.5  # Hard kill at -1.5% daily loss
-    max_open_positions: int = 3       # Max concurrent open positions in portfolio
-    max_spread_pips: float = 1.5      # Reject live entries when spread exceeds this
+    daily_loss_kill_pct: Optional[float] = None  # Hard kill at -1.5% daily loss
+    max_open_positions: Optional[int] = None       # Max concurrent open positions in portfolio
+    max_spread_pips: Optional[float] = None      # Reject live entries when spread exceeds this
     prop_max_drawdown_pct: Optional[float] = None  # Optional peak-to-trough equity halt
-    max_consecutive_losses: int = 0   # Optional consecutive-loss daily halt (0 = off)
+    max_consecutive_losses: Optional[int] = None   # Optional consecutive-loss daily halt (0 = off)
+    prop_initial_balance: Optional[float] = None   # Optional fixed prop floor start equity
+    safety_state_path: Optional[str] = None        # Persisted equity peak / streak state file
+    news_blackout_csv: Optional[str] = None        # Optional CSV of UTC high-impact news timestamps
+    news_blackout_minutes: Optional[int] = None    # +/- minutes around high-impact news to block entries
 
     # ── Data cache directory (relative to project root) ──────────────────────
     data_dir: str = "data/cache"

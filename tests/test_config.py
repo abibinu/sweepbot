@@ -136,3 +136,38 @@ class TestConfigCredentialLoading:
         assert gbp_cfg.mt5_deviation == 4
         assert gbp_cfg.risk_per_trade_pct == 0.5
         assert gbp_cfg.enable_breakeven is False
+
+    def test_loads_risk_cost_and_prop_settings_from_local_config(self, monkeypatch, tmp_path):
+        monkeypatch.delenv("SWEEPBOT_RISK_PCT", raising=False)
+        monkeypatch.delenv("PROP_MAX_DRAWDOWN_PCT", raising=False)
+        monkeypatch.delenv("MAX_CONSECUTIVE_LOSSES", raising=False)
+        monkeypatch.delenv("SWEEPBOT_MAX_SPREAD_PIPS", raising=False)
+        monkeypatch.delenv("SWEEPBOT_COMMISSION_USD", raising=False)
+        monkeypatch.delenv("SWEEPBOT_DAILY_KILL_PCT", raising=False)
+
+        state_file = str(tmp_path / "safety_state.json")
+        monkeypatch.setattr(
+            "sweepbot.config.load_local_config",
+            lambda: {
+                "risk_per_trade_pct": 0.5,
+                "prop_max_drawdown_pct": 8.0,
+                "max_consecutive_losses": 4,
+                "max_spread_pips": 2.2,
+                "commission_usd_per_lot": 6.0,
+                "daily_loss_kill_pct": 2.0,
+                "prop_initial_balance": 100000.0,
+                "safety_state_path": state_file,
+            },
+        )
+        cfg = Config(strategy_mode="scalping")
+        assert cfg.risk_per_trade_pct == 0.5
+        assert cfg.prop_max_drawdown_pct == 8.0
+        assert cfg.max_consecutive_losses == 4
+        assert cfg.max_spread_pips == 2.2
+        assert cfg.commission_usd_per_lot == 6.0
+        assert cfg.daily_loss_kill_pct == 2.0
+        assert cfg.prop_initial_balance == 100000.0
+        assert cfg.safety_state_path == state_file
+
+        monkeypatch.setenv("PROP_MAX_DRAWDOWN_PCT", "6.5")
+        assert Config().prop_max_drawdown_pct == 6.5

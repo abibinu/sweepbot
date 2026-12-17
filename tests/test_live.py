@@ -1084,11 +1084,17 @@ class TestContinuousDaemonAndMT5Resilience:
         assert bid == pytest.approx(1.09000)
         assert adj_cfg.spread_pips == pytest.approx(0.6)
 
-    def test_mt5_today_trade_summary_restores_caps_and_day_start_balance(self, monkeypatch):
+    def test_mt5_today_trade_summary_restores_caps_and_day_start_balance(self, monkeypatch, tmp_path):
         from dataclasses import replace
         from sweepbot.live import runner
 
-        cfg_utc = replace(CFG, strategy_mode="scalping", mt5_server_tz="UTC", max_consecutive_losses=2)
+        cfg_utc = replace(
+            CFG,
+            strategy_mode="scalping",
+            mt5_server_tz="UTC",
+            max_consecutive_losses=2,
+            safety_state_path=str(tmp_path / "safety_state.json"),
+        )
         day_start = pd.Timestamp("2026-12-16 02:30:00", tz=TZ_IST).tz_convert("UTC")
         t_in1 = int(pd.Timestamp("2026-12-16 07:10:00", tz="UTC").timestamp())
         t_out1 = int(pd.Timestamp("2026-12-16 07:40:00", tz="UTC").timestamp())
@@ -1152,3 +1158,217 @@ class TestContinuousDaemonAndMT5Resilience:
             notifier=MagicMock(is_enabled=False),
         )
         assert reason_consec == "consecutive-loss-halt"
+
+
+class TestStage1AndStage2Safety:
+    def test_adopts_orphaned_open_positions_and_enforces_max_hold_and_time_exit(self, monkeypatch, tmp_path):
+        from dataclasses import replace
+        from sweepbot.live import runner
+
+        cfg = replace(
+            CFG,
+            strategy_mode="scalping",
+            scalp_max_holding_minutes=180,
+            safety_state_path=str(tmp_path / "safety.json"),
+        )
+        now_ist = pd.Timestamp("2026-12-16 16:30:00", tz=TZ_IST)
+        opened_old = pd.Timestamp("2026-12-16 13:20:00", tz=TZ_IST)  # 190m old >= 180m limit
+
+        closed_tickets = []
+        open_list = [
+            {
+                "ticket": "9901",
+                "symbol": "USDJPY",
+                "direction": "LONG",
+                "lots": 0.5,
+                "open_price": 150.0,
+                "sl": 149.85,
+                "tp": 150.375,
+                "open_time": opened_old,
+            }
+        ]
+
+        broker = MagicMock()
+        broker.get_account_balance.return_value = 10_000.0
+        broker.verify_server_clock.return_value = (True, "ok")
+        broker.get_m1_bars.return_value = pd.DataFrame()
+        broker.get_open_positions.side_effect = lambda symbol=None: list(open_list)
+        broker.check_sl_tp.return_value = []
+
+        def fake_close(ticket):
+            closed_tickets.append(ticket)
+            open_list[:] = [p for p in open_list if p["ticket"] != ticket]
+            return True
+
+        broker.close_position.side_effect = fake_close
+        monkeypatch.setattr(runner, "_now_ist", lambda: now_ist)
+
+        runner._run_scalp_session(
+            broker=broker,
+            symbols=["EURUSD", "USDJPY"],
+            cfg=cfg,
+            dry_run=False,
+            poll_interval_sec=0.01,
+            wait_for_arm=False,
+            max_bars=1,
+            skip_bar_wait=True,
+            notifier=MagicMock(is_enabled=False),
+        )
+        assert closed_tickets == ["9901"]
+
+        # Starting after time_exit must still adopt and close open positions before returning
+        open_list.append({
+            "ticket": "9902",
+            "symbol": "EURUSD",
+            "direction": "LONG",
+            "lots": 0.5,
+            "open_price": 1.10,
+            "sl": 1.0985,
+            "tp": 1.10375,
+            "open_time": pd.Timestamp("2026-12-16 17:00:00", tz=TZ_IST),
+        })
+        monkeypatch.setattr(runner, "_now_ist", lambda: pd.Timestamp("2026-12-16 23:00:00", tz=TZ_IST))
+        _, reason, _, _ = runner._run_scalp_session(
+            broker=broker,
+            symbols=["EURUSD", "USDJPY"],
+            cfg=cfg,
+            dry_run=False,
+            poll_interval_sec=0.01,
+            wait_for_arm=False,
+            max_bars=None,
+            skip_bar_wait=True,
+            notifier=MagicMock(is_enabled=False),
+        )
+        assert reason == "time-exit"
+        assert "9902" in closed_tickets
+
+    def test_persisted_prop_drawdown_halts_next_day_and_live_streak_updates(self, monkeypatch, tmp_path):
+        from dataclasses import replace
+        from sweepbot.live import runner
+
+        state_file = str(tmp_path / "safety_state.json")
+        cfg = replace(
+            CFG,
+            strategy_mode="scalping",
+            mt5_login=777,
+            prop_max_drawdown_pct=8.0,
+            max_consecutive_losses=1,
+            daily_loss_kill_pct=5.0,
+            safety_state_path=state_file,
+        )
+
+        # Day 1 starts at $10,000, records live closed losing trade -> consec_losses=1 -> halts mid-session
+        monkeypatch.setattr(runner, "_now_ist", lambda: pd.Timestamp("2026-12-16 14:00:00", tz=TZ_IST))
+        broker = MagicMock()
+        broker.verify_server_clock.return_value = (True, "ok")
+        broker.get_m1_bars.return_value = pd.DataFrame()
+        broker.get_open_positions.return_value = []
+        broker.get_today_trade_summary.return_value = {
+            "trades_by_symbol": {"EURUSD": 0, "USDJPY": 0},
+            "total_trades": 0,
+            "realized_pnl": 0.0,
+            "day_start_balance": 10_000.0,
+            "consecutive_losses": 0,
+        }
+        broker.get_account_balance.return_value = 10_000.0
+        broker.check_sl_tp.return_value = ["501"]
+        broker.get_last_closed_pnl.return_value = -100.0
+
+        _, reason_streak, _, _ = runner._run_scalp_session(
+            broker=broker,
+            symbols=["EURUSD", "USDJPY"],
+            cfg=cfg,
+            dry_run=False,
+            poll_interval_sec=0.01,
+            wait_for_arm=False,
+            max_bars=None,
+            skip_bar_wait=True,
+            notifier=MagicMock(is_enabled=False),
+        )
+        assert reason_streak == "consecutive-loss-halt"
+
+        # Day 2 starts at $9,000 (-10% below Day 1's persisted $10,000 peak) -> must halt immediately
+        cfg_day2 = replace(cfg, max_consecutive_losses=0)
+        monkeypatch.setattr(runner, "_now_ist", lambda: pd.Timestamp("2026-12-17 14:00:00", tz=TZ_IST))
+        broker.get_account_balance.return_value = 9_000.0
+        broker.get_today_trade_summary.return_value = {
+            "trades_by_symbol": {"EURUSD": 0, "USDJPY": 0},
+            "total_trades": 0,
+            "realized_pnl": 0.0,
+            "day_start_balance": 9_000.0,
+            "consecutive_losses": 0,
+        }
+        _, reason_dd, _, _ = runner._run_scalp_session(
+            broker=broker,
+            symbols=["EURUSD", "USDJPY"],
+            cfg=cfg_day2,
+            dry_run=False,
+            poll_interval_sec=0.01,
+            wait_for_arm=False,
+            max_bars=None,
+            skip_bar_wait=True,
+            notifier=MagicMock(is_enabled=False),
+        )
+        assert reason_dd == "prop-drawdown-halt"
+
+    def test_scalping_wakes_one_minute_early_for_0700_utc_bar_and_news_blackout(self, monkeypatch, tmp_path):
+        from dataclasses import replace
+        from sweepbot.live import runner
+
+        cfg = replace(CFG, strategy_mode="scalping")
+        slept_targets = []
+        monkeypatch.setattr(runner, "_now_ist", lambda: pd.Timestamp("2026-12-16 10:00:00", tz=TZ_IST))
+        monkeypatch.setattr(runner, "_sleep_until", lambda target, **kw: slept_targets.append(target))
+        fake_broker = MagicMock()
+        fake_broker.ensure_connected.return_value = True
+
+        with pytest.raises(KeyboardInterrupt):
+            runner._run_continuous_loop(
+                broker=fake_broker,
+                symbol_list=["EURUSD", "USDJPY"],
+                cfg=cfg,
+                dry_run=False,
+                poll_interval_sec=0.01,
+                wait_for_arm=True,
+                skip_bar_wait=True,
+                strategy_mode="scalping",
+                session_fn=lambda *a, **kw: (_ for _ in ()).throw(KeyboardInterrupt("done")),
+                notifier=MagicMock(is_enabled=False),
+            )
+        assert slept_targets[0] == pd.Timestamp("2026-12-16 12:29:00", tz=TZ_IST)
+
+        # News blackout within +/- 5 min of event timestamp
+        news_csv = tmp_path / "news.csv"
+        news_csv.write_text("timestamp\n2026-12-16 13:30:00+00:00\n", encoding="utf-8")
+        events = runner._load_news_events_utc(replace(cfg, news_blackout_csv=str(news_csv)))
+        inside = pd.Timestamp("2026-12-16 13:27:00", tz="UTC").tz_convert(TZ_IST)
+        outside = pd.Timestamp("2026-12-16 13:36:00", tz="UTC").tz_convert(TZ_IST)
+        assert runner._in_news_blackout(inside, events, 5) is True
+        assert runner._in_news_blackout(outside, events, 5) is False
+
+    def test_paper_broker_uses_live_mt5_spread_and_persists_positions(self, tmp_path):
+        state_file = str(tmp_path / "paper_state.json")
+        mock_mt5 = MagicMock()
+        mock_mt5.symbols_get.return_value = []
+        mock_mt5.symbol_info.return_value = None
+        # Live spread = 1.4 pips (1.10014 - 1.10000)
+        mock_mt5.symbol_info_tick.return_value = MagicMock(bid=1.10000, ask=1.10014)
+
+        pb = PaperBroker(mt5_module=mock_mt5, cfg=CFG, initial_balance=10_000.0, state_path=state_file)
+        assert pb.get_ask("EURUSD") == pytest.approx(1.10014)
+        assert pb._live_spread_pips("EURUSD") == pytest.approx(1.4)
+
+        order = _make_dummy_order(
+            direction=Direction.LONG, symbol="EURUSD",
+            entry_price=1.10014, stop_price=1.09850, target_price=1.10424,
+            risk_pips=16.4, lot_size=0.60,
+        )
+        ticket = pb.place_order(order)
+        assert ticket is not None
+
+        # Restart PaperBroker pointing to same state_path -> restores balance and open position
+        pb_restarted = PaperBroker(mt5_module=mock_mt5, cfg=CFG, initial_balance=10_000.0, state_path=state_file)
+        restarted_open = pb_restarted.get_open_positions()
+        assert len(restarted_open) == 1
+        assert restarted_open[0]["ticket"] == ticket
+        assert pb_restarted._balance == pytest.approx(pb._balance)

@@ -84,6 +84,7 @@ class MT5Broker(BrokerBase):
         self._recovered_tickets: set[str] = set()
         self._active_orders: dict[str, OrderSpec] = {}
         self._breakeven_active: set[str] = set()
+        self._last_closed_pnls: dict[str, float] = {}
 
     # ── Connection lifecycle ──────────────────────────────────────────────────
 
@@ -786,6 +787,45 @@ class MT5Broker(BrokerBase):
             self.close_position(pos["ticket"])
         log.info("[MT5] All positions closed at %s", reason)
 
+    def get_last_closed_pnl(self, ticket: str) -> Optional[float]:
+        """Return realized net USD P&L recorded when *ticket* closed, if known."""
+        return self._last_closed_pnls.get(str(ticket))
+
+    def _deal_summary_for_position(
+        self,
+        ticket: str,
+        default_price: float,
+        fallback_comm: float = 0.0,
+    ) -> tuple[float, float, float]:
+        """Compute (gross_profit, net_usd, exit_price) from MT5 position deal history."""
+        deals = self._mt5.history_deals_get(position=int(ticket))
+        gross_profit = 0.0
+        total_swap = 0.0
+        total_comm = 0.0
+        has_real_comm = False
+        exit_price = default_price
+        if deals:
+            for d in deals:
+                p_val = getattr(d, "profit", None)
+                if isinstance(p_val, (int, float)):
+                    gross_profit += float(p_val)
+                s_val = getattr(d, "swap", None)
+                if isinstance(s_val, (int, float)):
+                    total_swap += float(s_val)
+                c_val = getattr(d, "commission", None)
+                if isinstance(c_val, (int, float)):
+                    has_real_comm = True
+                    total_comm += float(c_val)
+            last_price = getattr(deals[-1], "price", None)
+            if isinstance(last_price, (int, float)) and last_price > 0:
+                exit_price = float(last_price)
+        net_usd = (
+            gross_profit + total_swap + total_comm
+            if has_real_comm
+            else gross_profit - fallback_comm
+        )
+        return gross_profit, net_usd, exit_price
+
     def check_sl_tp(self, symbol: Optional[str] = None, notifier: Optional[any] = None) -> list[str]:
         """
         Check open MT5 positions for dynamic breakeven (+1.3R) and track closed positions.
@@ -798,7 +838,7 @@ class MT5Broker(BrokerBase):
         open_positions = {str(p["ticket"]): p for p in self.get_open_positions(symbol)}
         closed_tickets = []
 
-        # 1. Detect closed positions
+        # 1. Detect closed positions (tracked in-session and recovered pre-restart)
         tracked_tickets = list(self._active_orders.keys())
         for ticket in tracked_tickets:
             if symbol is not None and self._active_orders[ticket].symbol != symbol:
@@ -806,35 +846,13 @@ class MT5Broker(BrokerBase):
             if ticket not in open_positions:
                 order = self._active_orders.pop(ticket)
                 self._breakeven_active.discard(ticket)
+                self._recovered_tickets.discard(ticket)
                 closed_tickets.append(ticket)
 
-                deals = mt5.history_deals_get(position=int(ticket))
-                gross_profit = 0.0
-                total_swap = 0.0
-                total_comm = 0.0
-                has_real_comm = False
-                exit_price = order.entry_price
-                if deals:
-                    for d in deals:
-                        p_val = getattr(d, "profit", None)
-                        if isinstance(p_val, (int, float)):
-                            gross_profit += float(p_val)
-                        s_val = getattr(d, "swap", None)
-                        if isinstance(s_val, (int, float)):
-                            total_swap += float(s_val)
-                        c_val = getattr(d, "commission", None)
-                        if isinstance(c_val, (int, float)):
-                            has_real_comm = True
-                            total_comm += float(c_val)
-                    last_price = getattr(deals[-1], "price", None)
-                    if isinstance(last_price, (int, float)) and last_price > 0:
-                        exit_price = float(last_price)
-
-                net_usd = (
-                    gross_profit + total_swap + total_comm
-                    if has_real_comm
-                    else gross_profit - order.commission_usd
+                gross_profit, net_usd, exit_price = self._deal_summary_for_position(
+                    ticket, order.entry_price, fallback_comm=order.commission_usd
                 )
+                self._last_closed_pnls[ticket] = net_usd
                 usd_per_pip_lot = pip_value_usd_per_lot(order.symbol, exit_price)
                 risk_usd = order.risk_pips * usd_per_pip_lot * order.lot_size
                 net_r = net_usd / risk_usd if risk_usd > 0 else 0.0
@@ -852,6 +870,27 @@ class MT5Broker(BrokerBase):
                         pnl_usd=net_usd,
                         exit_price=exit_price,
                     )
+
+        if symbol is None:
+            for ticket in list(self._recovered_tickets):
+                if ticket not in open_positions:
+                    self._recovered_tickets.discard(ticket)
+                    closed_tickets.append(ticket)
+                    gross_profit, net_usd, exit_price = self._deal_summary_for_position(ticket, 0.0)
+                    self._last_closed_pnls[ticket] = net_usd
+                    log.info(
+                        "[MT5] Recovered position %s closed @ %.5f | Net: %+.2f USD",
+                        ticket, exit_price, net_usd,
+                    )
+                    if notifier and hasattr(notifier, "notify_close"):
+                        notifier.notify_close(
+                            ticket=ticket,
+                            symbol=self.cfg.symbol,
+                            reason="Broker SL/TP Exit",
+                            net_r=0.0,
+                            pnl_usd=net_usd,
+                            exit_price=exit_price,
+                        )
 
         # 2. Dynamic Breakeven Trailing (+1.3R)
         if getattr(self.cfg, "enable_breakeven", True):

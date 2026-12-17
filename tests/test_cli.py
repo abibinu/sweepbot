@@ -212,3 +212,33 @@ class TestCli:
         ])
         assert res_int.exit_code == 0
         assert any("Interrupted" in r for r, _, _ in term_calls)
+
+    def test_live_defaults_to_scalping_eu_uj_and_prop_flags(self, monkeypatch):
+        captured = {}
+
+        class OkBroker:
+            def __init__(self, cfg):
+                captured["cfg"] = cfg
+            def connect(self):
+                return True
+            def disconnect(self):
+                pass
+
+        monkeypatch.setattr("sweepbot.live.mt5.MT5Broker", OkBroker)
+        monkeypatch.setattr(
+            "sweepbot.live.runner.run_live",
+            lambda broker, symbols, cfg, dry_run, wait_for_arm, continuous=True: captured.update({
+                "symbols": symbols,
+                "strategy_mode": cfg.strategy_mode,
+            }),
+        )
+
+        res = CliRunner().invoke(main, [
+            "live", "--mode", "live", "--once", "--skip-wait",
+            "--prop-max-dd", "8.0", "--max-consec-losses", "3",
+        ])
+        assert res.exit_code == 0
+        assert captured["strategy_mode"] == "scalping"
+        assert captured["symbols"] == ["EURUSD", "USDJPY"]
+        assert captured["cfg"].prop_max_drawdown_pct == 8.0
+        assert captured["cfg"].max_consecutive_losses == 3

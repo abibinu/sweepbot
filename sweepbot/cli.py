@@ -295,11 +295,11 @@ def verify_tz(ctx, csv_path):
 @main.command()
 @click.option("--mode", type=click.Choice(["paper", "live"]), default="paper",
               show_default=True, help="Trading mode")
-@click.option("--strategy", type=click.Choice(["sweep", "scalping"]), default="sweep",
+@click.option("--strategy", type=click.Choice(["sweep", "scalping"]), default="scalping",
               show_default=True, help="Strategy profile")
 @click.option("--dry-run", is_flag=True, default=False,
               help="Detect signals but do NOT place orders")
-@click.option("--symbol", default="EURUSD,GBPUSD,USDJPY,AUDUSD,USDCAD", show_default=True,
+@click.option("--symbol", default="EURUSD,USDJPY", show_default=True,
               help="Forex symbol(s) to trade (comma-separated for multi-pair)")
 @click.option("--early-only/--all-window", "early_only", default=True,
               help="Restrict entries before 19:00 IST / 09:30 NY cash open")
@@ -311,6 +311,10 @@ def verify_tz(ctx, csv_path):
               help="Max live spread in pips allowed for entries (default: 1.5)")
 @click.option("--commission", "commission_usd", default=None, type=float,
               help="Commission USD per standard lot round-turn (e.g. 6.0)")
+@click.option("--prop-max-dd", default=None, type=float,
+              help="Max overall peak-to-trough drawdown % before halting (e.g. 8.0)")
+@click.option("--max-consec-losses", default=None, type=int,
+              help="Max consecutive losing trades before halting session (0 = off)")
 @click.option("--skip-wait", is_flag=True, default=False,
               help="Skip waiting for the strategy's initial session start time")
 @click.option("--once", is_flag=True, default=False,
@@ -322,11 +326,11 @@ def verify_tz(ctx, csv_path):
 @click.option("--server", default=None, help="MT5 broker server")
 @click.option("--mt5-path", default=None, help="Path to MT5 terminal64.exe")
 @click.pass_context
-def live(ctx, mode, strategy, dry_run, symbol, early_only, risk_pct, max_positions, max_spread, commission_usd, skip_wait, once, tg_token, tg_chat_id, login, password, server, mt5_path):
+def live(ctx, mode, strategy, dry_run, symbol, early_only, risk_pct, max_positions, max_spread, commission_usd, prop_max_dd, max_consec_losses, skip_wait, once, tg_token, tg_chat_id, login, password, server, mt5_path):
     """Run the live / paper trading session continuously (or single-session with --once)."""
     import dataclasses
     import os
-    from sweepbot.config import CFG
+    from sweepbot.config import Config
     from sweepbot.live.notify import TelegramNotifier
 
     symbols = [s.strip().upper() for s in symbol.split(",") if s.strip()]
@@ -347,6 +351,10 @@ def live(ctx, mode, strategy, dry_run, symbol, early_only, risk_pct, max_positio
         overrides["max_spread_pips"] = max_spread
     if commission_usd is not None:
         overrides["commission_usd_per_lot"] = commission_usd
+    if prop_max_dd is not None:
+        overrides["prop_max_drawdown_pct"] = prop_max_dd
+    if max_consec_losses is not None:
+        overrides["max_consecutive_losses"] = max_consec_losses
     token = tg_token or os.environ.get("TELEGRAM_BOT_TOKEN")
     chat = tg_chat_id or os.environ.get("TELEGRAM_CHAT_ID")
     if token:
@@ -362,7 +370,7 @@ def live(ctx, mode, strategy, dry_run, symbol, early_only, risk_pct, max_positio
         overrides["mt5_server"] = server
     if mt5_path is not None:
         overrides["mt5_path"] = mt5_path
-    cfg = dataclasses.replace(CFG, **overrides)
+    cfg = Config(**overrides)
     if strategy == "scalping":
         assert not cfg.enable_breakeven, "enable_breakeven must be False in scalping mode"
 
@@ -417,7 +425,11 @@ def live(ctx, mode, strategy, dry_run, symbol, early_only, risk_pct, max_positio
                         details="Check MT5 terminal running, login credentials, and mt5_path.",
                     )
                 sys.exit(1)
-            broker = PaperBroker(mt5_module=mt5_broker._mt5, cfg=cfg)
+            broker = PaperBroker(
+                mt5_module=mt5_broker._mt5,
+                cfg=cfg,
+                state_path="logs/paper_state.json",
+            )
         else:
             from sweepbot.live.mt5 import MT5Broker
             broker = MT5Broker(cfg=cfg)

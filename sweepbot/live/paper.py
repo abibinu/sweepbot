@@ -9,9 +9,11 @@ Uses the same M1 fill and dynamic breakeven logic as the backtest for consistenc
 from __future__ import annotations
 
 import datetime as dt
+import json
 import logging
 import uuid
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Optional
 
 import pandas as pd
@@ -46,13 +48,114 @@ class PaperBroker(BrokerBase):
     Positions are held in memory with multi-pair support and realized P&L tracking.
     """
 
-    def __init__(self, mt5_module=None, cfg=CFG, initial_balance: float = 10_000.0):
+    def __init__(
+        self,
+        mt5_module=None,
+        cfg=CFG,
+        initial_balance: float = 10_000.0,
+        state_path: Optional[str] = None,
+    ):
         self.cfg = cfg
         self._positions: dict[str, _PaperPosition] = {}
         self._closed_trades: list[dict] = []
+        self._last_closed_pnls: dict[str, float] = {}
         self._mt5 = mt5_module  # optional real MT5 for price feed
         self._balance: float = initial_balance
         self._initial_balance: float = initial_balance
+        self._state_path: Optional[Path] = Path(state_path) if state_path else None
+        if self._state_path is not None:
+            self._load_state()
+
+    def _save_state(self) -> None:
+        if self._state_path is None:
+            return
+        try:
+            self._state_path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "balance": self._balance,
+                "initial_balance": self._initial_balance,
+                "positions": [
+                    {
+                        "ticket": p.ticket,
+                        "direction": p.direction.name,
+                        "lots": p.lots,
+                        "open_price": p.open_price,
+                        "sl": p.sl,
+                        "tp": p.tp,
+                        "open_time": p.open_time.isoformat(),
+                        "symbol": p.symbol,
+                        "risk_pips": p.risk_pips,
+                        "initial_sl": p.initial_sl,
+                        "breakeven_active": p.breakeven_active,
+                        "commission_usd": p.commission_usd,
+                    }
+                    for p in self._positions.values()
+                ],
+                "closed_trades": self._closed_trades[-200:],
+            }
+            self._state_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        except Exception as exc:
+            log.warning("[PAPER] Failed to save state to %s: %s", self._state_path, exc)
+
+    def _load_state(self) -> None:
+        if self._state_path is None or not self._state_path.exists():
+            return
+        try:
+            data = json.loads(self._state_path.read_text(encoding="utf-8"))
+            if isinstance(data.get("balance"), (int, float)):
+                self._balance = float(data["balance"])
+            if isinstance(data.get("initial_balance"), (int, float)):
+                self._initial_balance = float(data["initial_balance"])
+            for raw in data.get("positions", []):
+                pos = _PaperPosition(
+                    ticket=str(raw["ticket"]),
+                    direction=Direction[str(raw["direction"])],
+                    lots=float(raw["lots"]),
+                    open_price=float(raw["open_price"]),
+                    sl=float(raw["sl"]),
+                    tp=float(raw["tp"]),
+                    open_time=pd.Timestamp(raw["open_time"]),
+                    symbol=str(raw["symbol"]),
+                    risk_pips=float(raw.get("risk_pips", 0.0)),
+                    initial_sl=float(raw.get("initial_sl", raw["sl"])),
+                    breakeven_active=bool(raw.get("breakeven_active", False)),
+                    commission_usd=float(raw.get("commission_usd", 0.0)),
+                )
+                self._positions[pos.ticket] = pos
+            if isinstance(data.get("closed_trades"), list):
+                self._closed_trades = list(data["closed_trades"])
+            if self._positions:
+                log.warning(
+                    "[PAPER STATE RECOVERY] Restored %d open position(s), balance=$%.2f",
+                    len(self._positions), self._balance,
+                )
+        except Exception as exc:
+            log.warning("[PAPER] Failed to load state from %s: %s", self._state_path, exc)
+
+    def get_last_closed_pnl(self, ticket: str) -> Optional[float]:
+        return self._last_closed_pnls.get(str(ticket))
+
+    def _live_spread_pips(self, symbol: str) -> float:
+        pip = pip_size(symbol)
+        if self._mt5 is not None and pip > 0:
+            try:
+                from sweepbot.live.mt5 import resolve_mt5_symbol
+                actual_sym = resolve_mt5_symbol(self._mt5, symbol)
+                tick = self._mt5.symbol_info_tick(actual_sym)
+                if tick and getattr(tick, "ask", 0) > 0 and getattr(tick, "bid", 0) > 0:
+                    return max(0.0, (float(tick.ask) - float(tick.bid)) / pip)
+            except Exception:
+                pass
+        return float(self.cfg.spread_pips)
+
+    def get_ask(self, symbol: str) -> float:
+        if self._mt5 is not None:
+            from sweepbot.live.mt5 import resolve_mt5_symbol
+            actual_sym = resolve_mt5_symbol(self._mt5, symbol)
+            tick = self._mt5.symbol_info_tick(actual_sym)
+            if tick and getattr(tick, "ask", 0) > 0:
+                return float(tick.ask)
+        return self.get_current_bid(symbol) + float(self.cfg.spread_pips) * pip_size(symbol)
 
     def ensure_connected(self, max_retries: int = 3, retry_delay_sec: float = 5.0) -> bool:
         """Verify underlying MT5 price feed connection when available."""
@@ -87,7 +190,7 @@ class PaperBroker(BrokerBase):
                 if pos.direction == Direction.LONG:
                     pips = (bid - pos.open_price) / pip
                 else:
-                    ask = bid + self.cfg.spread_pips * pip
+                    ask = bid + self._live_spread_pips(pos.symbol) * pip
                     pips = (pos.open_price - ask) / pip
                 total_unrealized += pips * usd_per_pip_lot * pos.lots
             except Exception:
@@ -121,6 +224,7 @@ class PaperBroker(BrokerBase):
         )
         self._positions[ticket] = pos
         self._balance -= order.commission_usd
+        self._save_state()
         log.info(
             "[PAPER] Order placed: %s %s %.2fL @ %.5f SL=%.5f TP=%.5f ticket=%s (comm: $%.2f)",
             order.direction.name, sym,
@@ -143,7 +247,7 @@ class PaperBroker(BrokerBase):
                 if pos.direction == Direction.LONG:
                     exit_price = bid
                 else:
-                    exit_price = bid + self.cfg.spread_pips * pip
+                    exit_price = bid + self._live_spread_pips(pos.symbol) * pip
             except Exception:
                 exit_price = pos.open_price
 
@@ -163,6 +267,8 @@ class PaperBroker(BrokerBase):
             "[PAPER] Closed %s %s @ %.5f (open: %.5f | PnL: %+.2f USD | %+.2fR)",
             ticket, pos.symbol, exit_price, pos.open_price, gross_usd, net_r,
         )
+        net_pnl = gross_usd - pos.commission_usd
+        self._last_closed_pnls[ticket] = net_pnl
         self._closed_trades.append({
             "ticket": ticket,
             "symbol": pos.symbol,
@@ -174,9 +280,10 @@ class PaperBroker(BrokerBase):
             "tp": pos.tp,
             "gross_pnl_usd": gross_usd,
             "commission_usd": pos.commission_usd,
-            "net_pnl_usd": gross_usd - pos.commission_usd,
+            "net_pnl_usd": net_pnl,
             "net_r": net_r,
         })
+        self._save_state()
         return True
 
     def get_open_positions(self, symbol: Optional[str] = None) -> list[dict]:
@@ -238,7 +345,7 @@ class PaperBroker(BrokerBase):
                 continue
 
             pip = pip_size(pos.symbol)
-            ask = bid + self.cfg.spread_pips * pip
+            ask = bid + self._live_spread_pips(pos.symbol) * pip
 
             # 1. Dynamic Breakeven Trailing (trigger at +1.3R)
             if getattr(self.cfg, "enable_breakeven", True) and not pos.breakeven_active and pos.risk_pips > 0:
@@ -249,6 +356,7 @@ class PaperBroker(BrokerBase):
                     if bid >= pos.open_price + trigger_dist:
                         pos.sl = pos.open_price + buf
                         pos.breakeven_active = True
+                        self._save_state()
                         log.info("[BREAKEVEN] %s %s moved to %.5f", pos.symbol, ticket, pos.sl)
                         if notifier and hasattr(notifier, "notify_breakeven"):
                             notifier.notify_breakeven(
@@ -259,6 +367,7 @@ class PaperBroker(BrokerBase):
                     if ask <= pos.open_price - trigger_dist:
                         pos.sl = pos.open_price - buf
                         pos.breakeven_active = True
+                        self._save_state()
                         log.info("[BREAKEVEN] %s %s moved to %.5f", pos.symbol, ticket, pos.sl)
                         if notifier and hasattr(notifier, "notify_breakeven"):
                             notifier.notify_breakeven(

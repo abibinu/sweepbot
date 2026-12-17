@@ -132,7 +132,7 @@ The locked **#11** scalping profile runs on **`EURUSD, USDJPY`** and resamples M
 (`12:30 IST` up to New York open at `17:30 IST` summer / `18:30 IST` winter, with zero overlap against the NY sweep strategy),
 detecting two-candle rolling 3-hour (`36` M5 bars) liquidity sweeps >= `2.5` pips with >= `0.5` rejection-wick ratio and confirming candle closes,
 `11.0–25.0` pip stop bounds (plus `1.0` pip buffer), a `2.5R` target, a `180`-minute maximum holding time,
-`1.0%` default risk per trade (`0.75%` recommended on 10% prop drawdown accounts such as FundingPips), and a strict **`1` trade/day** portfolio cap (`1` per symbol / `1` across the portfolio).
+`1.0%` default risk per trade (`0.50%` recommended on 10% prop drawdown accounts such as FundingPips), and a strict **`1` trade/day** portfolio cap (`1` per symbol / `1` across the portfolio).
 
 Verified walk-forward results (`2024` in-sample -> `2025` & `2026` out-of-sample, `US_EET -> UTC`, `$6.00/lot` round-turn commission + `0.5` pip spread):
 - **2-Pair London Core (`EURUSD, USDJPY`, `2024–2026`)**: `187` trades (~`6.5`/month across full 2024–2025 data), `46.5%` WR, `+0.256R` avg net (`+47.85R` total net, **`8.10R` max DD**, 95% CI `[+0.045, +0.473]`).
@@ -181,12 +181,12 @@ Run in paper trading mode (tracks positions virtually using live prices):
 sweepbot live --mode paper --symbol EURUSD
 ```
 
-Run the M5 scalper in live/demo or paper mode (use `--risk-pct 0.75 --max-spread 1.5 --commission 6.0` for prop-firm accounts such as FundingPips, where `8.10R` max DD stays around `5.92%` with `+41.5%` simulated return and ~`-0.8%` worst day):
+Run the M5 scalper in live/demo or paper mode (`--strategy scalping --symbol EURUSD,USDJPY` is now the default for `sweepbot live`; use `--risk-pct 0.5 --max-spread 1.5 --commission 6.0 --prop-max-dd 8.0` for Raw ECN prop accounts such as FundingPips):
 ```bash
-sweepbot live --mode live --strategy scalping --symbol EURUSD,USDJPY
+sweepbot live --mode live
 ```
 
-Live execution includes closed-bar validation, magic-number (`20261026`) position and deal-history ownership, symmetric live spread + `0.10R` entry slippage filtering (`--max-spread`), `MT5_DEVIATION=5` order slippage cap, mid-day restart recovery of daily trade counts and loss limits, and optional `prop_max_drawdown_pct` / `max_consecutive_losses` guards in `config.json`.
+Live execution includes closed-bar validation (`12:29 IST` pre-arm wake so `07:00 UTC` / `12:30 IST` M5 is evaluated cleanly), magic-number (`20261026`) position ownership and post-restart position adoption, symmetric live spread + `0.10R` entry slippage filtering (`--max-spread`), `MT5_DEVIATION=5` order slippage cap, persisted equity peak & consecutive-loss state (`logs/safety_state.json`), optional `news_blackout_csv`, and risk/prop overrides loaded directly from `config.json` or CLI flags (`--prop-max-dd`, `--max-consec-losses`).
 
 This is an M5 intraday scalping strategy (evaluating completed M5 bars from live MT5 M1 streams), not true tick-level high-frequency trading. Forward-test on your demo account to monitor live spreads and slippage before deploying real funds.
 
@@ -213,7 +213,7 @@ SweepBot supports unattended multi-day operation on an **AWS EC2 Windows** insta
      - If using `t2.micro` / `t3.micro` (`1 GB` RAM): configure a `2–4 GB` Windows pagefile (`SystemPropertiesPerformance` / virtual memory), keep only 1 terminal open, close unneeded MT5 charts, and cap MT5 `Tools -> Options -> Charts -> Max bars in chart` to `5000` (and `Max bars in history` to `10000`) to avoid OOM crashes.
    - **Security Group**: Allow inbound RDP (`TCP 3389`) from **My IP** only; SweepBot requires zero open inbound ports.
 2. **Timezone safety & broker clock conversion**: All trading windows, rollover checks, and file logs (`logs/sweepbot.log`) explicitly operate in IST (`Asia/Kolkata`) and NY time (`America/New_York`), independent of the EC2 Windows OS timezone (UTC or Australian AEST/AEDT). Broker bar and position timestamps default to `"US_EET"` (`NY+7`, matching Vantage's `17:00 NY = 00:00` server rollover across both EU and US DST switches), with a startup and per-session `verify_server_clock()` gate and hourly `[SCALP HEARTBEAT]` diagnostics in `logs/sweepbot.log`.
-3. **MT5 Auto-Reconnect & Credentials**: Configure MT5 credentials and Telegram tokens in `.gitignore`'d `config.json` (or via environment variables `MT5_LOGIN`, `MT5_PASSWORD`, `MT5_SERVER`, `MT5_PATH`, `MT5_SERVER_TZ`, `MT5_DEVIATION`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`):
+3. **MT5 Auto-Reconnect, Risk Limits & Credentials**: Configure MT5 credentials, Telegram tokens, and optional risk/prop safeguards in `.gitignore`'d `config.json` (or via environment variables `MT5_LOGIN`, `MT5_PASSWORD`, `MT5_SERVER`, `MT5_PATH`, `MT5_SERVER_TZ`, `MT5_DEVIATION`, `SWEEPBOT_RISK_PCT`, `PROP_MAX_DRAWDOWN_PCT`, `MAX_CONSECUTIVE_LOSSES`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`):
    ```json
    {
      "mt5_login": 12345678,
@@ -221,6 +221,11 @@ SweepBot supports unattended multi-day operation on an **AWS EC2 Windows** insta
      "mt5_server": "VantageInternational-Demo",
      "mt5_path": "C:\\Program Files\\Vantage Markets MT5 Terminal\\terminal64.exe",
      "mt5_server_tz": "US_EET",
+     "risk_per_trade_pct": 0.5,
+     "max_spread_pips": 1.5,
+     "commission_usd_per_lot": 6.0,
+     "prop_max_drawdown_pct": 8.0,
+     "max_consecutive_losses": 4,
      "telegram_bot_token": "your-bot-token",
      "telegram_chat_id": "your-chat-id"
    }
@@ -228,13 +233,13 @@ SweepBot supports unattended multi-day operation on an **AWS EC2 Windows** insta
 4. **Important MT5 GUI / RDP note on AWS EC2 Windows**:
    - MetaTrader 5 requires an interactive Windows desktop session for Python's `MetaTrader5` IPC bridge. Keep your user signed in and **disconnect RDP without signing out** (closing the RDP window leaves the desktop session alive; locking the session or choosing *Sign out* stops GUI IPC).
    - Enable **Algo Trading** (`Ctrl+E`) inside MT5 before launching SweepBot, and save your account login in MT5. Order filling modes (`IOC`/`FOK`/`RETURN`) are detected automatically per symbol.
-5. **Launch continuous 24/7 execution**:
+5. **Launch continuous 24/7 execution** (defaults to `scalping` on `EURUSD,USDJPY`):
    ```powershell
-   python -m sweepbot.cli live --mode live --strategy scalping --symbol EURUSD,USDJPY
+   python -m sweepbot.cli live --mode live
    ```
    Or with single-session exit for manual runs/Task Scheduler:
    ```powershell
-   python -m sweepbot.cli live --mode live --strategy scalping --symbol EURUSD,USDJPY --once
+   python -m sweepbot.cli live --mode live --once
    ```
 6. **Telegram lifecycle alerts**: In addition to entry, breakeven, close, and kill-switch alerts, SweepBot notifies Telegram on session standby (with next session wake time), MT5 connection drops/recoveries, recoverable loop errors, and process termination (`Ctrl+C`, `SIGTERM`, MT5 connection failure, or fatal errors), with an automatic `certifi` CA fallback for fresh Windows Server VMs.
 
@@ -253,7 +258,9 @@ python -m pytest tests/ --cov=sweepbot --cov-report=term-missing
 
 ## Acceptance Criteria and Validation Status
 
-Validation Protocol (SDD Section 8) results across 2024 to 2026 (~1.9 million M1 bars from MT5):
+> **Legacy NY M15 `sweep` note**: The archived figures below reflect the original SDD Section 8 benchmark under `$3.00/lot` commission and `0.2p` spread before the `US_EET -> UTC` broker timestamp fix. When re-tested with `US_EET -> UTC` alignment under Vantage Raw ECN costs (`$6.00/lot + 0.5p`), the legacy NY `sweep` strategy produced **`-2.05R`** (`106` trades across `EURUSD + GBPUSD`, `95% CI [-0.254, +0.222]`). **Do not trade `sweep` mode live**; `sweepbot live` defaults to **`scalping` mode (`EURUSD,USDJPY`)**.
+
+Legacy Validation Protocol (SDD Section 8) results (`$3.00/lot`, `0.2p` spread):
 
 ### Two-Pair Portfolio (EURUSD + GBPUSD)
 
