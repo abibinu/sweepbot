@@ -71,8 +71,11 @@ def _download_year(year: int, cfg=CFG) -> pd.DataFrame:
     """
     mt5 = _get_mt5()
     _ensure_mt5_connected(cfg)
+    from sweepbot.live.mt5 import resolve_mt5_symbol
+    actual_sym = resolve_mt5_symbol(mt5, cfg.symbol)
+    mt5.symbol_select(actual_sym, True)
 
-    log.info("Downloading %s M1 for %d from MT5...", cfg.symbol, year)
+    log.info("Downloading %s (broker=%s) M1 for %d from MT5...", cfg.symbol, actual_sym, year)
     all_frames: list[pd.DataFrame] = []
 
     for month in range(1, 13):
@@ -86,7 +89,7 @@ def _download_year(year: int, cfg=CFG) -> pd.DataFrame:
         t1 = int(m_start.timestamp())
         t2 = int(m_end.timestamp())
 
-        rates = mt5.copy_rates_range(cfg.symbol, mt5.TIMEFRAME_M1, t1, t2)
+        rates = mt5.copy_rates_range(actual_sym, mt5.TIMEFRAME_M1, t1, t2)
         if rates is not None and len(rates) > 0:
             server_tz = getattr(cfg, "mt5_server_tz", None) or "US_EET"
             df_m = pd.DataFrame(rates)

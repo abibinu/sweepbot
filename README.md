@@ -135,10 +135,11 @@ detecting two-candle rolling 3-hour (`36` M5 bars) liquidity sweeps >= `2.5` pip
 `1.0%` default risk per trade (`0.50%` recommended on 10% prop drawdown accounts such as FundingPips), and a strict **`1` trade/day** portfolio cap (`1` per symbol / `1` across the portfolio).
 
 Historical simulation results (`2024` in-sample + `2025–2026` validation period reused when refining target/hold, `US_EET -> UTC`, `$6.00/lot` round-turn commission + `0.5` pip spread):
-- **2-Pair London Core (`EURUSD, USDJPY`, `2024–2026`)**: `187` trades (~`6.5`/month across full 2024–2025 data), `39.6%` WR, `+0.455R` avg net (`+85.1R` total net, **`9.1R` max DD**, 95% CI `[+0.180, +0.740]`).
-- **Yearly Breakdown (`2024` initial sample -> `2025–2026` validation period reused)**: `2024`: `+30.9R` (`9.1R` DD) | `2025`: `+40.3R` (`8.2R` DD) | `2026` (`EURUSD` cache starts July 20): `+14.0R` (`3.2R` DD).
-- **Harsh ECN Stress (`$8.00/lot + 0.8p` spread)**: `194` trades, `39.2%` WR, `+0.394R` avg net (`+76.4R`, `9.6R` DD, 95% CI `[+0.130, +0.670]`).
-- **Next Holdout Required**: Export true unseen `2018–2023` data plus missing Jan–Jul `2026` `EURUSD` bars from MT5 and run unchanged before scaling funded risk.
+- **2-Pair London Core (`EURUSD, USDJPY`, `2024-01-01 -> 2026-12-18`)**: `192` trades (~`6.5`/month across full 2024–2025 data), `38.5%` WR, `+0.408R` avg net (`+78.26R` total net, **`9.11R` max DD**, 95% CI `[+0.141, +0.682]`). (`Oct 30 – Dec 18, 2026` unseen end-of-year slice: `5` trades, `-3.72R`; `2024–2026-10-29` subset: `187` trades, `+85.1R`, `9.1R` DD.)
+- **Yearly Breakdown (`2024` initial sample -> `2025–2026` validation period reused)**: `2024`: `+30.9R` (`9.1R` DD) | `2025`: `+40.3R` (`8.2R` DD) | `2026` (through `Oct 29`, `EURUSD` starts July 20): `+14.0R` (`3.2R` DD).
+- **Harsh ECN Stress (`$8.00/lot + 0.8p` spread, through `2026-10-29`)**: `194` trades, `39.2%` WR, `+0.394R` avg net (`+76.4R`, `9.6R` DD, 95% CI `[+0.130, +0.670]`).
+- **Extra Pairs Tested Unchanged (`2024–2026`)**: `AUDUSD` (`11` trades, `-2.86R`) and `USDCAD` (`17` trades, `-13.78R`) did not pass.
+- **Next Holdout Required**: In MT5 set `Tools -> Options -> Charts -> Max bars in chart` to `Unlimited`, export `2018–2023` plus missing Jan–Jul `2026` `EURUSD` bars (local MT5 `maxbars=100,000` caps fresh downloads at `2026-09-11`), and run unchanged before scaling funded risk.
 
 Live/Demo MT5 execution (`--mode live --strategy scalping`) is enabled; forward-test on a demo account first to confirm live spread and execution quality with your broker.
 
