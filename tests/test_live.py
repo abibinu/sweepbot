@@ -1287,9 +1287,46 @@ class TestStage1AndStage2Safety:
         )
         assert reason_streak == "consecutive-loss-halt"
 
-        # Day 2 starts at $9,000 (-10% below Day 1's persisted $10,000 peak) -> must halt immediately
-        cfg_day2 = replace(cfg, max_consecutive_losses=0)
-        monkeypatch.setattr(runner, "_now_ist", lambda: pd.Timestamp("2026-12-17 14:00:00", tz=TZ_IST))
+        # Same-day restart (max_bars=None) remains halted cleanly so streak limits aren't bypassed mid-day
+        broker.check_sl_tp.return_value = []
+        _, reason_same_day, _, _ = runner._run_scalp_session(
+            broker=broker,
+            symbols=["EURUSD", "USDJPY"],
+            cfg=cfg,
+            dry_run=False,
+            poll_interval_sec=0.01,
+            wait_for_arm=False,
+            max_bars=None,
+            skip_bar_wait=True,
+            notifier=MagicMock(is_enabled=False),
+        )
+        assert reason_same_day == "consecutive-loss-halt"
+
+        # Next trading day at healthy $10,000 must reset consec_losses -> no permanent lockout
+        monkeypatch.setattr(runner, "_now_ist", lambda: pd.Timestamp("2026-12-17 18:35:00", tz=TZ_IST))
+        broker.get_today_trade_summary.return_value = {
+            "trades_by_symbol": {"EURUSD": 0, "USDJPY": 0},
+            "total_trades": 0,
+            "realized_pnl": 0.0,
+            "day_start_balance": 10_000.0,
+            "consecutive_losses": 0,
+        }
+        _, reason_next_day_ok, _, _ = runner._run_scalp_session(
+            broker=broker,
+            symbols=["EURUSD", "USDJPY"],
+            cfg=cfg,
+            dry_run=False,
+            poll_interval_sec=0.01,
+            wait_for_arm=False,
+            max_bars=None,
+            skip_bar_wait=True,
+            notifier=MagicMock(is_enabled=False),
+        )
+        assert reason_next_day_ok == "entry-window-ended"
+
+        # Day 3 starts at $9,000 (-10% below persisted $10,000 peak) -> prop DD floor still halts!
+        cfg_day3 = replace(cfg, max_consecutive_losses=0)
+        monkeypatch.setattr(runner, "_now_ist", lambda: pd.Timestamp("2026-12-18 14:00:00", tz=TZ_IST))
         broker.get_account_balance.return_value = 9_000.0
         broker.get_today_trade_summary.return_value = {
             "trades_by_symbol": {"EURUSD": 0, "USDJPY": 0},
@@ -1301,7 +1338,7 @@ class TestStage1AndStage2Safety:
         _, reason_dd, _, _ = runner._run_scalp_session(
             broker=broker,
             symbols=["EURUSD", "USDJPY"],
-            cfg=cfg_day2,
+            cfg=cfg_day3,
             dry_run=False,
             poll_interval_sec=0.01,
             wait_for_arm=False,

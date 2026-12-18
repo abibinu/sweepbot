@@ -202,14 +202,14 @@ class Config:
                 return v
             return str(v).strip().lower() not in ("0", "false", "no", "off")
 
-        object.__setattr__(self, "scalp_target_r", _pick(self.scalp_target_r, None, "scalp_target_r", float, 2.5))
-        object.__setattr__(self, "scalp_max_holding_minutes", _pick(self.scalp_max_holding_minutes, None, "scalp_max_holding_minutes", int, 180))
+        object.__setattr__(self, "scalp_target_r", _pick(self.scalp_target_r, None, "scalp_target_r", float, 3.5))
+        object.__setattr__(self, "scalp_max_holding_minutes", _pick(self.scalp_max_holding_minutes, None, "scalp_max_holding_minutes", int, 300))
         object.__setattr__(self, "risk_per_trade_pct", _pick(self.risk_per_trade_pct, "SWEEPBOT_RISK_PCT", "risk_per_trade_pct", float, 1.0))
         object.__setattr__(self, "spread_pips", _pick(self.spread_pips, "SWEEPBOT_SPREAD_PIPS", "spread_pips", float, 0.2))
         object.__setattr__(self, "commission_usd_per_lot", _pick(self.commission_usd_per_lot, "SWEEPBOT_COMMISSION_USD", "commission_usd_per_lot", float, 3.00))
         object.__setattr__(self, "daily_loss_kill_pct", _pick(self.daily_loss_kill_pct, "SWEEPBOT_DAILY_KILL_PCT", "daily_loss_kill_pct", float, 1.5))
         object.__setattr__(self, "max_open_positions", _pick(self.max_open_positions, "SWEEPBOT_MAX_POSITIONS", "max_open_positions", int, 3))
-        object.__setattr__(self, "max_spread_pips", _pick(self.max_spread_pips, "SWEEPBOT_MAX_SPREAD_PIPS", "max_spread_pips", float, 1.5))
+        object.__setattr__(self, "max_spread_pips", _pick(self.max_spread_pips, "SWEEPBOT_MAX_SPREAD_PIPS", "max_spread_pips", float, 2.5))
         object.__setattr__(self, "prop_max_drawdown_pct", _pick(self.prop_max_drawdown_pct, "PROP_MAX_DRAWDOWN_PCT", "prop_max_drawdown_pct", float, None))
         object.__setattr__(self, "max_consecutive_losses", _pick(self.max_consecutive_losses, "MAX_CONSECUTIVE_LOSSES", "max_consecutive_losses", int, 0))
         object.__setattr__(self, "prop_initial_balance", _pick(self.prop_initial_balance, "PROP_INITIAL_BALANCE", "prop_initial_balance", float, None))

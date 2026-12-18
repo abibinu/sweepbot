@@ -308,7 +308,7 @@ def verify_tz(ctx, csv_path):
 @click.option("--max-positions", default=None, type=int,
               help="Max concurrent open positions across portfolio (default: 3)")
 @click.option("--max-spread", default=None, type=float,
-              help="Max live spread in pips allowed for entries (default: 1.5)")
+              help="Max live spread in pips allowed for entries (default: 2.5)")
 @click.option("--commission", "commission_usd", default=None, type=float,
               help="Commission USD per standard lot round-turn (e.g. 6.0)")
 @click.option("--prop-max-dd", default=None, type=float,

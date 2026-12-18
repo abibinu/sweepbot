@@ -50,9 +50,9 @@ def _sweep_reject_m1_bars(
     # Risk from ~1.1005 to (1.0996 - 0.0001) = 10 pips (inside [7, 20] pips)
     add_m5_bar(1.0999, 1.1006, 1.0998, 1.1005)
 
-    # Bar 40+ (target hit at 2.5R -> ~1.1032)
-    add_m5_bar(1.1005, 1.1038, 1.1003, 1.1035)
-    add_m5_bar(1.1035, 1.1040, 1.1030, 1.1038)
+    # Bar 40+ (target hit up to 3.5R -> ~1.1043)
+    add_m5_bar(1.1005, 1.1048, 1.1003, 1.1044)
+    add_m5_bar(1.1044, 1.1050, 1.1040, 1.1048)
 
     if add_incomplete_tail:
         rows.append({
@@ -135,7 +135,9 @@ class TestM5ScalpSignals:
         assert cfg.scalp_sweep_min_pips == 2.5
         assert cfg.scalp_min_stop_pips == 11.0
         assert cfg.scalp_max_stop_pips == 25.0
-        assert cfg.scalp_target_r == 2.5
+        assert cfg.scalp_target_r == 3.5
+        assert cfg.scalp_max_holding_minutes == 300
+        assert cfg.max_spread_pips == 2.5
         assert cfg.scalp_min_rejection_ratio == 0.5
 
         day1 = pd.Timestamp("2025-06-10 13:00:00", tz=TZ_IST)

@@ -236,19 +236,22 @@ def _save_safety_state(
     peak_equity: float,
     consec_losses: int,
     processed_tickets: list[str],
+    session_date: Optional[dt.date] = None,
 ) -> None:
-    """Persist prop drawdown floor, peak equity, and loss streak across restarts/days."""
+    """Persist prop drawdown floor, peak equity, and daily loss streak across restarts."""
     path_str = getattr(cfg, "safety_state_path", None)
     if not path_str:
         return
     try:
         path = Path(path_str)
         path.parent.mkdir(parents=True, exist_ok=True)
+        day_str = str(session_date or _now_ist().date())
         payload = {
             "account_login": getattr(cfg, "mt5_login", None),
             "initial_balance": float(initial_balance),
             "peak_equity": float(peak_equity),
             "consec_losses": int(consec_losses),
+            "last_session_date": day_str,
             "processed_tickets": processed_tickets[-50:],
             "updated_at": _now_ist().isoformat(),
         }
@@ -349,14 +352,20 @@ def _init_session_safety_state(
         start_balance,
         cur_balance,
     )
-    if saved_state and isinstance(saved_state.get("consec_losses"), int):
-        consec_losses = int(saved_state["consec_losses"])
+    if saved_state and saved_state.get("last_session_date") == str(trade_date):
+        if isinstance(saved_state.get("consec_losses"), int):
+            consec_losses = int(saved_state["consec_losses"])
+    elif saved_state and isinstance(saved_state.get("consec_losses"), int) and saved_state.get("consec_losses", 0) > 0:
+        log.info(
+            "[SAFETY STATE] New trading day %s — resetting prior day's consecutive-loss streak (%d -> 0).",
+            trade_date, int(saved_state["consec_losses"]),
+        )
     if hist_closed_pnls:
         consec_losses = max(consec_losses, hist_consec)
     if isinstance(saved_state.get("processed_tickets"), list):
         processed_tickets = [str(t) for t in saved_state["processed_tickets"]]
     if max_bars is None:
-        _save_safety_state(cfg, initial_balance, peak_equity, consec_losses, processed_tickets)
+        _save_safety_state(cfg, initial_balance, peak_equity, consec_losses, processed_tickets, session_date=trade_date)
     kill_threshold = start_balance * (1.0 - cfg.daily_loss_kill_pct / 100.0)
     return start_balance, initial_balance, peak_equity, consec_losses, processed_tickets, kill_threshold
 
