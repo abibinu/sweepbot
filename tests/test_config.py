@@ -171,3 +171,14 @@ class TestConfigCredentialLoading:
 
         monkeypatch.setenv("PROP_MAX_DRAWDOWN_PCT", "6.5")
         assert Config().prop_max_drawdown_pct == 6.5
+
+    def test_malformed_config_raises_instead_of_silent_fallback(self, monkeypatch):
+        import pytest
+
+        monkeypatch.setattr("sweepbot.config.load_local_config", lambda: {"risk_per_trade_pct": "bad_num"})
+        with pytest.raises(ValueError, match="risk_per_trade_pct"):
+            Config()
+
+        monkeypatch.setattr("sweepbot.config.load_local_config", lambda: {"enable_news_filter": "maybe"})
+        with pytest.raises(ValueError, match="enable_news_filter"):
+            Config()

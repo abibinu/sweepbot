@@ -134,10 +134,11 @@ detecting two-candle rolling 3-hour (`36` M5 bars) liquidity sweeps >= `2.5` pip
 `11.0–25.0` pip stop bounds (plus `1.0` pip buffer), a **`3.5R` target**, a **`300`-minute maximum holding time**,
 `1.0%` default risk per trade (`0.50%` recommended on 10% prop drawdown accounts such as FundingPips), and a strict **`1` trade/day** portfolio cap (`1` per symbol / `1` across the portfolio).
 
-Verified walk-forward results (`2024` in-sample -> `2025` & `2026` out-of-sample, `US_EET -> UTC`, `$6.00/lot` round-turn commission + `0.5` pip spread):
+Historical simulation results (`2024` in-sample + `2025–2026` validation period reused when refining target/hold, `US_EET -> UTC`, `$6.00/lot` round-turn commission + `0.5` pip spread):
 - **2-Pair London Core (`EURUSD, USDJPY`, `2024–2026`)**: `187` trades (~`6.5`/month across full 2024–2025 data), `39.6%` WR, `+0.455R` avg net (`+85.1R` total net, **`9.1R` max DD**, 95% CI `[+0.180, +0.740]`).
-- **Walk-Forward Yearly Split**: `2024` (IS): `+30.9R` (`9.1R` DD) | `2025` (OOS): `+40.3R` (`8.2R` DD) | `2026` (OOS, `EURUSD` cache starts July 20): `+14.0R` (`3.2R` DD).
+- **Yearly Breakdown (`2024` initial sample -> `2025–2026` validation period reused)**: `2024`: `+30.9R` (`9.1R` DD) | `2025`: `+40.3R` (`8.2R` DD) | `2026` (`EURUSD` cache starts July 20): `+14.0R` (`3.2R` DD).
 - **Harsh ECN Stress (`$8.00/lot + 0.8p` spread)**: `194` trades, `39.2%` WR, `+0.394R` avg net (`+76.4R`, `9.6R` DD, 95% CI `[+0.130, +0.670]`).
+- **Next Holdout Required**: Export true unseen `2018–2023` data plus missing Jan–Jul `2026` `EURUSD` bars from MT5 and run unchanged before scaling funded risk.
 
 Live/Demo MT5 execution (`--mode live --strategy scalping`) is enabled; forward-test on a demo account first to confirm live spread and execution quality with your broker.
 

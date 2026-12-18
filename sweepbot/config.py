@@ -9,8 +9,11 @@ handles the DST-aware shift to NY time internally via timeutil.py.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import logging
 from typing import Optional
 from zoneinfo import ZoneInfo
+
+log = logging.getLogger(__name__)
 
 # ── Canonical timezones ─────────────────────────────────────────────────────
 TZ_IST = ZoneInfo("Asia/Kolkata")
@@ -24,9 +27,12 @@ def load_local_config() -> dict:
     cfg_file = Path("config.json")
     if cfg_file.exists():
         try:
-            return json.loads(cfg_file.read_text(encoding="utf-8"))
-        except Exception:
-            return {}
+            data = json.loads(cfg_file.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise ValueError(f"Failed to parse config.json: {exc}") from exc
+        if not isinstance(data, dict):
+            raise ValueError("config.json must contain a JSON object")
+        return data
     return {}
 
 # ── 1 pip in price terms ────────────────────────────────────────────────────
@@ -193,14 +199,20 @@ class Config:
             if raw not in (None, ""):
                 try:
                     return cast(raw)
-                except (TypeError, ValueError):
-                    return default
+                except (TypeError, ValueError) as exc:
+                    src = f"{env_key} / {json_key}" if env_key else json_key
+                    raise ValueError(f"Invalid configuration value for {src}: {raw!r}") from exc
             return default
 
         def _as_bool(v) -> bool:
             if isinstance(v, bool):
                 return v
-            return str(v).strip().lower() not in ("0", "false", "no", "off")
+            norm = str(v).strip().lower()
+            if norm in ("1", "true", "yes", "on"):
+                return True
+            if norm in ("0", "false", "no", "off"):
+                return False
+            raise ValueError(f"Expected boolean value, got {v!r}")
 
         object.__setattr__(self, "scalp_target_r", _pick(self.scalp_target_r, None, "scalp_target_r", float, 3.5))
         object.__setattr__(self, "scalp_max_holding_minutes", _pick(self.scalp_max_holding_minutes, None, "scalp_max_holding_minutes", int, 300))
@@ -230,12 +242,7 @@ class Config:
                 object.__setattr__(self, "telegram_chat_id", str(chat_id))
 
         if self.mt5_login is None:
-            raw_login = os.environ.get("MT5_LOGIN") or local_cfg.get("mt5_login")
-            if raw_login not in (None, ""):
-                try:
-                    object.__setattr__(self, "mt5_login", int(raw_login))
-                except (TypeError, ValueError):
-                    pass
+            object.__setattr__(self, "mt5_login", _pick(None, "MT5_LOGIN", "mt5_login", int, None))
 
         if self.mt5_password is None:
             pwd = os.environ.get("MT5_PASSWORD") or local_cfg.get("mt5_password")
@@ -257,14 +264,14 @@ class Config:
             object.__setattr__(self, "mt5_server_tz", str(srv_tz))
 
         if self.mt5_deviation is None:
-            raw_dev = os.environ.get("MT5_DEVIATION") or local_cfg.get("mt5_deviation")
-            if raw_dev not in (None, ""):
-                try:
-                    object.__setattr__(self, "mt5_deviation", int(raw_dev))
-                except (TypeError, ValueError):
-                    object.__setattr__(self, "mt5_deviation", 5)
-            else:
-                object.__setattr__(self, "mt5_deviation", 5)
+            object.__setattr__(self, "mt5_deviation", _pick(None, "MT5_DEVIATION", "mt5_deviation", int, 5))
+
+        if self.strategy_mode == "scalping" and 0 < int(self.max_consecutive_losses or 0) < 8:
+            log.warning(
+                "[CONFIG WARNING] max_consecutive_losses=%d is tight for %.1fR scalping "
+                "(simulated losing streaks reach 10); consider 0 (off) or >= 8.",
+                self.max_consecutive_losses, self.scalp_target_r,
+            )
 
     @classmethod
     def for_symbol(cls, symbol: str, **overrides) -> "Config":

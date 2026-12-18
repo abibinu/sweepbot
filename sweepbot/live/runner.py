@@ -319,6 +319,55 @@ def _poll_closed_trades(
     return consec_losses, changed
 
 
+def _log_effective_config(cfg: Config, symbols: list[str], dry_run: bool) -> None:
+    """Log sanitized effective runtime configuration (excluding secrets)."""
+    items = [
+        ("strategy", cfg.strategy_mode),
+        ("symbols", ",".join(symbols)),
+        ("dry_run", dry_run),
+        ("risk_pct", cfg.risk_per_trade_pct),
+        ("commission_usd", cfg.commission_usd_per_lot),
+        ("spread_pips", cfg.spread_pips),
+        ("max_spread_pips", cfg.max_spread_pips),
+        ("max_slippage_r", cfg.max_entry_slippage_r),
+        ("mt5_deviation", cfg.mt5_deviation),
+        ("mt5_server_tz", cfg.mt5_server_tz),
+        ("mt5_server", cfg.mt5_server),
+        ("mt5_login", cfg.mt5_login),
+        ("daily_kill_pct", cfg.daily_loss_kill_pct),
+        ("prop_max_dd_pct", cfg.prop_max_drawdown_pct),
+        ("prop_initial_bal", cfg.prop_initial_balance),
+        ("max_consec_losses", cfg.max_consecutive_losses),
+        ("max_positions", cfg.max_open_positions),
+        ("enable_news_filter", cfg.enable_news_filter),
+        ("news_blackout_min", cfg.news_blackout_minutes),
+        ("news_csv", cfg.news_blackout_csv),
+        ("safety_state_path", cfg.safety_state_path),
+    ]
+    if cfg.strategy_mode == "scalping":
+        items.extend([
+            ("scalp_tf_min", cfg.scalp_tf_minutes),
+            ("scalp_lookback", cfg.scalp_lookback_bars),
+            ("scalp_sweep_min_pips", cfg.scalp_sweep_min_pips),
+            ("scalp_stop_range", f"{cfg.scalp_min_stop_pips}-{cfg.scalp_max_stop_pips}+buf{cfg.scalp_stop_buffer_pips}"),
+            ("scalp_rej_ratio", cfg.scalp_min_rejection_ratio),
+            ("scalp_target_r", cfg.scalp_target_r),
+            ("scalp_max_hold_min", cfg.scalp_max_holding_minutes),
+            ("scalp_cap_sym_port", f"{cfg.scalp_max_trades_per_day}/{cfg.scalp_max_portfolio_trades_per_day}"),
+            ("scalp_start_ist", f"{cfg.scalp_session_start_h:02d}:{cfg.scalp_session_start_m:02d}"),
+            ("scalp_end_ny_open", cfg.scalp_end_at_ny_open),
+        ])
+    else:
+        items.extend([
+            ("target_r", cfg.target_r),
+            ("enable_be", cfg.enable_breakeven),
+            ("be_trigger_r", cfg.breakeven_trigger_r),
+            ("early_only", cfg.early_entries_only),
+        ])
+    summary = " | ".join(f"{k}={v}" for k, v in items)
+    log.info("[EFFECTIVE CONFIG] %s", summary)
+
+
 def _init_session_safety_state(
     broker: BrokerBase,
     trade_date: dt.date,
@@ -545,6 +594,7 @@ def _run_sweep_session(
         log.info("[TELEGRAM] Notifications enabled for chat_id: %s", notifier.chat_id)
         mode_label = "DRY RUN" if dry_run else ("LIVE" if not hasattr(broker, "_initial_balance") else "PAPER")
         notifier.notify_startup(str(trade_date), active_symbols, start_balance, kill_threshold, mode=mode_label)
+    _log_effective_config(cfg, active_symbols, dry_run)
 
     session_tickets: list[str] = []
     _adopt_open_positions(broker, session_tickets)
@@ -999,6 +1049,7 @@ def _run_scalp_session(
         cfg.scalp_max_holding_minutes,
         entry_end.strftime("%H:%M"),
     )
+    _log_effective_config(cfg, symbols, dry_run)
     if notifier.is_enabled:
         notifier.notify_startup(
             date_str=str(trade_date),

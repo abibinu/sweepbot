@@ -1486,3 +1486,25 @@ class TestStage1AndStage2Safety:
         assert len(restarted_open) == 1
         assert restarted_open[0]["ticket"] == ticket
         assert pb_restarted._balance == pytest.approx(pb._balance)
+
+    def test_log_effective_config_redacts_secrets(self, caplog):
+        import logging
+        from dataclasses import replace
+        from sweepbot.live.runner import _log_effective_config
+
+        cfg = replace(
+            CFG,
+            strategy_mode="scalping",
+            mt5_password="super_secret_pw",
+            telegram_bot_token="secret_tg_tok",
+        )
+        with caplog.at_level(logging.INFO, logger="sweepbot.live.runner"):
+            _log_effective_config(cfg, ["EURUSD", "USDJPY"], dry_run=False)
+
+        joined = "\n".join(rec.message for rec in caplog.records)
+        assert "[EFFECTIVE CONFIG]" in joined
+        assert "scalp_target_r=3.5" in joined
+        assert "scalp_max_hold_min=300" in joined
+        assert "max_spread_pips=2.5" in joined
+        assert "super_secret_pw" not in joined
+        assert "secret_tg_tok" not in joined
