@@ -12,6 +12,8 @@ class TestConfigSymbolProfiles:
         assert cfg.target_r == 2.5
         assert cfg.allowed_patterns == ("two_candle",)
         assert cfg.breakeven_trigger_r == 1.2
+        assert cfg.spread_pips == 0.5
+        assert cfg.commission_usd_per_lot == 6.0
 
     def test_eurusd_defaults(self):
         cfg = Config()

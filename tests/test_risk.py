@@ -124,9 +124,9 @@ class TestLotSize:
 
 class TestCommission:
     def test_commission_calculation(self):
-        """$3.00/lot commission."""
+        """$6.00/lot default Raw ECN commission."""
         comm = compute_commission(0.10)
-        assert comm == pytest.approx(0.30)
+        assert comm == pytest.approx(0.60)
 
     def test_commission_in_r(self):
         """Commission as fraction of R."""
@@ -138,8 +138,17 @@ class TestMultiAssetPip:
     def test_pip_size_multi_asset(self):
         from sweepbot.config import pip_size
         assert pip_size("EURUSD") == 0.0001
+        assert pip_size("EURUSD+") == 0.0001
         assert pip_size("GBPUSD") == 0.0001
         assert pip_size("USDJPY") == 0.01
+        assert pip_size("USDJPY.m") == 0.01
+        assert pip_size("EURJPY") == 0.01
+
+    def test_pip_size_rejects_uncalibrated_symbols(self):
+        from sweepbot.config import pip_size
+        for sym in ("XAUUSD", "XAGUSD", "US30", "BTCUSD", "EURUSDT", "INVALID"):
+            with pytest.raises(ValueError, match="Unsupported symbol"):
+                pip_size(sym)
 
     def test_pip_value_usd_per_lot(self):
         from sweepbot.risk import pip_value_usd_per_lot

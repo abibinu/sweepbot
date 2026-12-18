@@ -1151,8 +1151,8 @@ def _run_scalp_session(
                 )
                 if news_hit is not None:
                     log.warning(
-                        "[NEWS BLACKOUT] Deferring 180m max-hold close for %s (%s) inside +/-%dm of %s.",
-                        position["ticket"], pos_sym, cfg.news_blackout_minutes, news_hit.title,
+                        "[NEWS BLACKOUT] Deferring %dm max-hold close for %s (%s) inside +/-%dm of %s.",
+                        cfg.scalp_max_holding_minutes, position["ticket"], pos_sym, cfg.news_blackout_minutes, news_hit.title,
                     )
                     continue
                 log.info("Maximum holding time reached for %s; closing.", position["ticket"])

@@ -39,9 +39,26 @@ def load_local_config() -> dict:
 PIP = 0.0001  # Default (EURUSD, GBPUSD)
 
 
+_FX_CURRENCIES = frozenset({"EUR", "USD", "GBP", "JPY", "AUD", "CAD", "CHF", "NZD"})
+
+
 def pip_size(symbol: str) -> float:
-    """Return pip size for a given forex symbol."""
-    return 0.01 if "JPY" in symbol.upper() else 0.0001
+    """Return pip size for supported FX pairs; raise on uncalibrated symbols."""
+    import re
+
+    sym = symbol.upper().strip()
+    if len(sym) >= 6:
+        base, quote, suffix = sym[:3], sym[3:6], sym[6:]
+        if (
+            base in _FX_CURRENCIES
+            and quote in _FX_CURRENCIES
+            and base != quote
+            and re.fullmatch(r"(?:[.+_-].*|[MCR]|PRO|ECN|RAW)?", suffix)
+        ):
+            return 0.01 if quote == "JPY" else 0.0001
+    raise ValueError(
+        f"Unsupported symbol {symbol!r} for pip_size(): configure explicit pip contract sizing first."
+    )
 
 
 # ── Calibrated parameters per asset ──────────────────────────────────────────
@@ -217,8 +234,8 @@ class Config:
         object.__setattr__(self, "scalp_target_r", _pick(self.scalp_target_r, None, "scalp_target_r", float, 3.5))
         object.__setattr__(self, "scalp_max_holding_minutes", _pick(self.scalp_max_holding_minutes, None, "scalp_max_holding_minutes", int, 300))
         object.__setattr__(self, "risk_per_trade_pct", _pick(self.risk_per_trade_pct, "SWEEPBOT_RISK_PCT", "risk_per_trade_pct", float, 1.0))
-        object.__setattr__(self, "spread_pips", _pick(self.spread_pips, "SWEEPBOT_SPREAD_PIPS", "spread_pips", float, 0.2))
-        object.__setattr__(self, "commission_usd_per_lot", _pick(self.commission_usd_per_lot, "SWEEPBOT_COMMISSION_USD", "commission_usd_per_lot", float, 3.00))
+        object.__setattr__(self, "spread_pips", _pick(self.spread_pips, "SWEEPBOT_SPREAD_PIPS", "spread_pips", float, 0.5))
+        object.__setattr__(self, "commission_usd_per_lot", _pick(self.commission_usd_per_lot, "SWEEPBOT_COMMISSION_USD", "commission_usd_per_lot", float, 6.0))
         object.__setattr__(self, "daily_loss_kill_pct", _pick(self.daily_loss_kill_pct, "SWEEPBOT_DAILY_KILL_PCT", "daily_loss_kill_pct", float, 1.5))
         object.__setattr__(self, "max_open_positions", _pick(self.max_open_positions, "SWEEPBOT_MAX_POSITIONS", "max_open_positions", int, 3))
         object.__setattr__(self, "max_spread_pips", _pick(self.max_spread_pips, "SWEEPBOT_MAX_SPREAD_PIPS", "max_spread_pips", float, 2.5))

@@ -212,3 +212,42 @@ class TestM5ScalpSignals:
         assert len(res_high) == 2
         assert m_high.commission_drag > m_low.commission_drag
         assert m_high.total_net_r < m_low.total_net_r
+
+    def test_live_replay_signals_match_batch_scalp_signals(self):
+        """Step-by-step live M5 replay via latest_scalp_signal matches batch scalp_signals."""
+        bars_a = _sweep_reject_m1_bars(start_ist="2025-06-10 10:00:00")
+        bars_b = _sweep_reject_m1_bars(start_ist="2025-06-10 13:35:00")
+        # Stitch two non-overlapping windows inside the London session into one M1 series
+        gap_idx = pd.date_range(
+            bars_a.index[-1] + pd.Timedelta(minutes=1),
+            bars_b.index[0] - pd.Timedelta(minutes=1),
+            freq="min",
+        )
+        gap_df = pd.DataFrame(
+            {
+                "open": 1.1010,
+                "high": 1.1012,
+                "low": 1.1008,
+                "close": 1.1010,
+                "tick_volume": 20,
+            },
+            index=gap_idx,
+        )
+        m1_slice = pd.concat([bars_a, gap_df, bars_b])
+        cfg = Config(strategy_mode="scalping", scalp_min_stop_pips=7.0)
+
+        batch_signals = scalp_signals(m1_slice, cfg)
+        assert len(batch_signals) == 2
+
+        live_signals = []
+        # Walk every M5 close boundary just as runner._run_scalp_session does
+        m5_boundaries = m1_slice.index[m1_slice.index.minute % 5 == 0]
+        for closed_before in m5_boundaries:
+            closed_bars = m1_slice.loc[m1_slice.index < closed_before]
+            if closed_bars.empty:
+                continue
+            sig = latest_scalp_signal(closed_bars, cfg)
+            if sig is not None and sig.entry_bar_time.tz_convert("UTC") == closed_before:
+                live_signals.append(sig)
+
+        assert live_signals == batch_signals

@@ -82,9 +82,9 @@ def main(ctx: click.Context, verbose: bool) -> None:
 @click.option("--risk-pct", default=None, type=float,
               help="Override risk_per_trade_pct (e.g. 0.5)")
 @click.option("--spread", "spread_pips", default=None, type=float,
-              help="Override spread_pips for cost simulation (default: 0.2)")
+              help="Override spread_pips for cost simulation (default: 0.5)")
 @click.option("--commission", "commission_usd", default=None, type=float,
-              help="Override commission_usd_per_lot round-turn (e.g. 6.0 for Raw ECN)")
+              help="Override commission_usd_per_lot round-turn (default: 6.0)")
 @click.option("--symbol", default="EURUSD", show_default=True, help="Forex symbol (e.g. EURUSD, GBPUSD, USDJPY)")
 @click.option("--strategy", type=click.Choice(["sweep", "scalping"]), default="sweep",
               show_default=True, help="Strategy profile")
