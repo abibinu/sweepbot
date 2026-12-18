@@ -10,8 +10,10 @@ This folder (`data/exports/`) contains everything needed to reproduce SweepBot's
   - `AUDUSD_M1_2024_UTC.csv`, `AUDUSD_M1_2025_UTC.csv`, `AUDUSD_M1_2026_UTC.csv`
   - `USDCAD_M1_2024_UTC.csv`, `USDCAD_M1_2025_UTC.csv`, `USDCAD_M1_2026_UTC.csv`
   - `EURJPY_M1_2026_UTC.csv`, `GBPJPY_M1_2026_UTC.csv`, `XAUUSD_M1_2026_UTC.csv` (`2026-09-08/11 -> 2026-12-18`)
+  - **UTC M5 Bar CSVs (`2025-08-15 -> 2026-12-18`, `~6.5 MB` each)** — retrieved via MT5 `TIMEFRAME_M5` after unlocking `maxbars = Unlimited` (fills `Jan–Jul 2026 EURUSD` gap; calibrated to match M1 on `USDJPY Aug25–Dec26`: `50` trades, `+16.97R` vs `+16.95R` on M1):
+    - `EURUSD_M5_2025_2026_UTC.csv`, `USDJPY_M5_2025_2026_UTC.csv`, `EURJPY_M5_2025_2026_UTC.csv`, `GBPJPY_M5_2025_2026_UTC.csv`, `XAUUSD_M5_2025_2026_UTC.csv`
   - Columns: `timestamp` (ISO UTC), `open`, `high`, `low`, `close`, `tick_volume`, `spread` (MT5 points: e.g., `5` points = `0.5` pips on 5-digit pairs and 3-digit JPY pairs).
-  - **Coverage Caveat**: `USDJPY`, `GBPUSD`, `AUDUSD`, and `USDCAD` span `2024-01-01 22:00 UTC -> 2026-12-18 01:55 UTC`. `EURUSD_M1_2026_UTC.csv` begins at `2026-07-20 09:55 UTC -> 2026-12-18 01:55 UTC`. Local MT5 terminal (`maxbars=100,000`) capped fresh downloads at `2026-09-11`, so `2018–2023` and Jan–Jul `2026 EURUSD` require setting MT5 `Tools -> Options -> Charts -> Max bars in chart` to `Unlimited` first.
+  - **Coverage Caveat**: `USDJPY`, `GBPUSD`, `AUDUSD`, and `USDCAD` M1 span `2024-01-01 22:00 UTC -> 2026-12-18 01:55 UTC`. `EURUSD_M1_2026_UTC.csv` begins at `2026-07-20`, while `EURUSD_M5_2025_2026_UTC.csv` covers `Jan–Jul 2026`. Vantage's MT5 server hard-caps API pulls per request history batch at `~100,000` bars (`~3.2` mo M1, `~16` mo M5, `~4` yr M15, `~6` yr H1) even with `maxbars=Unlimited`, so `2018–2023` M1 requires interactive MT5 History Center `.hcc` sync or external historical CSVs.
 - **Reference Trade Exports** (`$6.00/lot` round-turn commission + `0.5` pip spread, updated through `2026-12-18`):
   - `trades_ref_35R_300m_EURUSD_USDJPY.csv` — Current **`3.5R / 300m`** profile (`192` trades, `38.5%` WR, `+78.26R` net, `9.11R` max DD, `95% CI [+0.141, +0.682]`).
   - `trades_ref_11_EURUSD_USDJPY.csv` — Prior **`#11` (`2.5R / 180m`)** baseline (`192` trades, `45.3%` WR, `+43.72R` net, `8.10R` max DD).
